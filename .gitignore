@@ -1,0 +1,13 @@
+# Sanal ortam
+venv/
+.venv/
+
+# Gizli anahtarlar (ASLA GitHub'a gitmez)
+.env
+
+# Python önbellek dosyaları
+__pycache__/
+*.pyc
+
+# PyCharm kişisel ayarları
+.idea/
