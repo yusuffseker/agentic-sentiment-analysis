@@ -1,0 +1,135 @@
+"""
+analyst.py — Analist Ajan (Ajan 1)
+
+Görev: Restoran yorumlarını tek bir Gemini API çağrısında (batch) analiz edip
+yemek / servis / hız / fiyat kırılımlarıyla birlikte saf JSON olarak döndürmek.
+"""
+
+import json
+import os
+
+from dotenv import load_dotenv
+from google import genai
+from google.genai import types
+
+# Kullanılacak model adı (değiştirmek istersen sadece burayı düzenle)
+MODEL_NAME = "gemini-4-hydrogen"
+
+# .env dosyasındaki değişkenleri yükle ve API anahtarını oku
+load_dotenv()
+API_KEY = os.getenv("GEMINI_API_KEY")
+
+# Modele verilecek talimat: ne yapacağını ve çıktı şemasını anlatır
+SYSTEM_PROMPT = """
+Sen bir restoran yorumu analiz uzmanısın. Sana numaralı Türkçe yorumlar verilecek.
+Her yorum için aşağıdaki şemada bir JSON nesnesi üret ve hepsini tek bir JSON LİSTESİ
+olarak, yorumların geliş sırasına göre döndür. Başka hiçbir metin ekleme.
+
+Şema:
+{
+  "yorum": "yorumun orijinal metni",
+  "genel_duygu": "pozitif" | "negatif" | "nötr",
+  "kategoriler": {
+    "yemek": "pozitif" | "negatif" | "nötr" | "belirtilmemiş",
+    "servis": "pozitif" | "negatif" | "nötr" | "belirtilmemiş",
+    "hiz": "pozitif" | "negatif" | "nötr" | "belirtilmemiş",
+    "fiyat": "pozitif" | "negatif" | "nötr" | "belirtilmemiş"
+  },
+  "ironi_suphesi": true | false,
+  "gerekce": "en fazla 1 kısa cümle"
+}
+
+Kurallar:
+- Yorumda bahsedilmeyen kategori için "belirtilmemiş" yaz.
+- Yorum ironik olabilir (örn. kötü bir durumu övgü gibi anlatıyorsa) ise
+  ironi_suphesi değerini true yap ve duyguyu gerçek anlamına göre belirle.
+"""
+
+
+def clean_reviews(reviews: list[str]) -> list[str]:
+    """Boş veya sadece boşluktan oluşan yorumları eler, kalanları temizler."""
+    return [r.strip() for r in reviews if isinstance(r, str) and r.strip()]
+
+
+def build_user_prompt(reviews: list[str]) -> str:
+    """Yorumları numaralandırıp tek bir metin haline getirir."""
+    lines = [f"{i}. {review}" for i, review in enumerate(reviews, start=1)]
+    return "Aşağıdaki yorumları analiz et:\n\n" + "\n".join(lines)
+
+
+def analyze_reviews(reviews: list[str]) -> list[dict]:
+    """
+    Yorumları tek bir API çağrısıyla analiz eder.
+    Başarılıysa analiz sözlüklerinden oluşan bir liste, hata olursa boş liste döner.
+    """
+    # 1) Boş yorumları filtrele
+    cleaned = clean_reviews(reviews)
+    if not cleaned:
+        print("Uyarı: Analiz edilecek geçerli yorum bulunamadı.")
+        return []
+
+    # 2) API anahtarı var mı kontrol et
+    if not API_KEY:
+        print("Hata: GEMINI_API_KEY bulunamadı. .env dosyanı kontrol et.")
+        return []
+
+    try:
+        # 3) İstemciyi oluştur ve tek seferde (batch) tüm yorumları gönder
+        client = genai.Client(api_key=API_KEY)
+        response = client.models.generate_content(
+            model=MODEL_NAME,
+            contents=build_user_prompt(cleaned),
+            config=types.GenerateContentConfig(
+                system_instruction=SYSTEM_PROMPT,
+                response_mime_type="application/json",  # saf JSON çıktısı iste
+                temperature=0,  # tutarlı sonuçlar için yaratıcılığı kapat
+            ),
+        )
+
+        # 4) Gelen metni JSON'a çevir
+        results = json.loads(response.text)
+
+        # 5) Beklenen formatta mı? (liste olmalı)
+        if not isinstance(results, list):
+            print("Hata: Model liste yerine farklı bir JSON formatı döndürdü.")
+            return []
+
+        return results
+
+    except json.JSONDecodeError as e:
+        print(f"JSON hatası: Model geçerli bir JSON döndürmedi. Detay: {e}")
+    except Exception as e:
+        # Ağ hatası, yanlış anahtar, yanlış model adı vb. API sorunları
+        print(f"API hatası: {e}")
+
+    return []
+
+
+def print_results(results: list[dict]) -> None:
+    """Analiz sonuçlarını terminalde okunaklı şekilde yazdırır."""
+    for i, item in enumerate(results, start=1):
+        print(f"--- Yorum {i} ---")
+        print(f"Yorum        : {item.get('yorum')}")
+        print(f"Genel duygu  : {item.get('genel_duygu')}")
+        for kategori, duygu in item.get("kategoriler", {}).items():
+            print(f"  {kategori:<8}: {duygu}")
+        print(f"İroni şüphesi: {item.get('ironi_suphesi')}")
+        print(f"Gerekçe      : {item.get('gerekce')}")
+        print()
+
+
+if __name__ == "__main__":
+    # Dört örnek yorum: pozitif, negatif, karışık ve gizli ironili
+    ornek_yorumlar = [
+        "Yemekler harikaydı, garson çok ilgiliydi ve fiyatlar gayet makul. Kesinlikle tekrar geleceğiz!",
+        "Siparişimiz 1 saat sonra geldi, yemek soğuktu ve garson suratsızdı. Bir daha asla.",
+        "Etler çok lezzetliydi ama servis yavaştı ve hesap beklediğimizden pahalı geldi.",
+        "Harika bir deneyimdi, çorbamı sadece 90 dakika bekledim. Sabır egzersizi için teşekkürler!",
+    ]
+
+    sonuclar = analyze_reviews(ornek_yorumlar)
+
+    if sonuclar:
+        print_results(sonuclar)
+    else:
+        print("Sonuç alınamadı.")
