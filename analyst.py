@@ -13,7 +13,7 @@ from google import genai
 from google.genai import types
 
 # Kullanılacak model adı (değiştirmek istersen sadece burayı düzenle)
-MODEL_NAME = "gemini-4-hydrogen"
+MODEL_NAME = "gemini-3.8-flash"
 
 # .env dosyasındaki değişkenleri yükle ve API anahtarını oku
 load_dotenv()
@@ -51,15 +51,41 @@ def clean_reviews(reviews: list[str]) -> list[str]:
     return [r.strip() for r in reviews if isinstance(r, str) and r.strip()]
 
 
-def build_user_prompt(reviews: list[str]) -> str:
-    """Yorumları numaralandırıp tek bir metin haline getirir."""
+def build_feedback_text(feedback: dict) -> str:
+    """Denetçi Ajanın bulduğu hataları, modele gidecek bir uyarı metnine çevirir."""
+    lines = [
+        "",
+        "ÖNEMLİ: Önceki analizin Denetçi Ajan tarafından reddedildi.",
+        "Aşağıdaki hataları ve düzeltme önerilerini dikkate alarak analizleri düzelt:",
+        "",
+    ]
+    for sorun in feedback.get("sorunlu_yorumlar", []):
+        lines.append(f"- Yorum #{sorun.get('sira_no')}: {sorun.get('yorum')}")
+        lines.append(f"  Hata: {sorun.get('hata')}")
+        lines.append(f"  Düzeltme önerisi: {sorun.get('duzeltme_onerisi')}")
+    lines.append("")
+    lines.append("Düzeltmeleri uygula, ancak yine TÜM yorumlar için eksiksiz bir JSON listesi döndür.")
+    return "\n".join(lines)
+
+
+def build_user_prompt(reviews: list[str], feedback: dict | None = None) -> str:
+    """
+    Yorumları numaralandırıp tek bir metin haline getirir.
+    Denetçiden geri bildirim geldiyse, uyarıları promptun sonuna ekler.
+    """
     lines = [f"{i}. {review}" for i, review in enumerate(reviews, start=1)]
-    return "Aşağıdaki yorumları analiz et:\n\n" + "\n".join(lines)
+    prompt = "Aşağıdaki yorumları analiz et:\n\n" + "\n".join(lines)
+
+    if feedback is not None:
+        prompt += "\n" + build_feedback_text(feedback)
+
+    return prompt
 
 
-def analyze_reviews(reviews: list[str]) -> list[dict]:
+def analyze_reviews(reviews: list[str], feedback: dict | None = None) -> list[dict]:
     """
     Yorumları tek bir API çağrısıyla analiz eder.
+    feedback: Denetçi Ajanın önceki analizi reddettiğinde verdiği sonuç (ilk turda None).
     Başarılıysa analiz sözlüklerinden oluşan bir liste, hata olursa boş liste döner.
     """
     # 1) Boş yorumları filtrele
@@ -78,7 +104,7 @@ def analyze_reviews(reviews: list[str]) -> list[dict]:
         client = genai.Client(api_key=API_KEY)
         response = client.models.generate_content(
             model=MODEL_NAME,
-            contents=build_user_prompt(cleaned),
+            contents=build_user_prompt(cleaned, feedback),
             config=types.GenerateContentConfig(
                 system_instruction=SYSTEM_PROMPT,
                 response_mime_type="application/json",  # saf JSON çıktısı iste
