@@ -86,10 +86,16 @@ def analyze_reviews(reviews: list[str]) -> list[dict]:
             ),
         )
 
-        # 4) Gelen metni JSON'a çevir
-        results = json.loads(response.text)
+        # 4) Yanıt metni boş (None) olabilir; önce bunu kontrol et
+        raw_text = response.text
+        if not raw_text:
+            print("Hata: Model boş bir yanıt döndürdü.")
+            return []
 
-        # 5) Beklenen formatta mı? (liste olmalı)
+        # 5) Gelen metni JSON'a çevir
+        results = json.loads(raw_text)
+
+        # 6) Beklenen formatta mı? (liste olmalı)
         if not isinstance(results, list):
             print("Hata: Model liste yerine farklı bir JSON formatı döndürdü.")
             return []
