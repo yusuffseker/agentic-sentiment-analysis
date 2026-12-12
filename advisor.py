@@ -1,0 +1,224 @@
+"""
+advisor.py — Danışman Ajan (Ajan 3)
+
+Görev: Doğrulanmış analiz listesinden, restoran sahibi için Türkçe Markdown
+formatında bir aksiyon raporu üretmek. Negatif yorum oranına göre
+`skills/` klasöründeki doğru kılavuz dosyasını seçip modele talimat olarak verir.
+"""
+
+import json
+import os
+from pathlib import Path
+
+from dotenv import load_dotenv
+from google import genai
+from google.genai import types
+
+# Kullanılacak model adı (değiştirmek istersen sadece burayı düzenle)
+MODEL_NAME = "gemini-3.8-flash"
+
+# .env dosyasındaki değişkenleri yükle ve API anahtarını oku
+load_dotenv()
+API_KEY = os.getenv("GEMINI_API_KEY")
+
+# Kılavuz (skill) dosyalarının bulunduğu klasör.
+# Path(__file__).parent: bu dosyanın bulunduğu klasör, böylece nereden
+# çalıştırırsan çalıştır yol doğru olur.
+SKILLS_DIR = Path(__file__).parent / "skills"
+
+# Negatif yorum oranı bu değere eşit veya büyükse kriz raporu kullanılır
+CRISIS_THRESHOLD = 0.40
+
+# Analist çıktısındaki dört kategori
+CATEGORIES = ["yemek", "servis", "hiz", "fiyat"]
+
+
+def calculate_negative_ratio(analyses: list[dict]) -> float:
+    """genel_duygu 'negatif' olan analizlerin tüm analizlere oranını (0-1) hesaplar."""
+    if not analyses:
+        return 0.0
+    negative_count = sum(1 for a in analyses if a.get("genel_duygu") == "negatif")
+    return negative_count / len(analyses)
+
+
+def select_skill(analyses: list[dict]) -> tuple[str, float, str]:
+    """
+    Negatif yorum oranına göre doğru kılavuz dosyasını seçip okur.
+    Döndürür: (skill_adi, negatif_orani, skill_icerigi)
+    Dosya bulunamazsa FileNotFoundError fırlatır (generate_report yakalar).
+    """
+    ratio = calculate_negative_ratio(analyses)
+
+    # Oran eşikten büyük veya eşitse kriz, değilse standart rapor
+    skill_name = "crisis_report" if ratio >= CRISIS_THRESHOLD else "standard_report"
+
+    skill_path = SKILLS_DIR / f"{skill_name}.md"
+    skill_content = skill_path.read_text(encoding="utf-8")
+
+    return skill_name, ratio, skill_content
+
+
+def count_category_distribution(analyses: list[dict]) -> dict:
+    """
+    Her kategori için duygu dağılımını sayar. Örnek çıktı:
+    {"yemek": {"pozitif": 2, "negatif": 1, "nötr": 0, "belirtilmemiş": 0}, ...}
+    """
+    distribution = {
+        category: {"pozitif": 0, "negatif": 0, "nötr": 0, "belirtilmemiş": 0}
+        for category in CATEGORIES
+    }
+    for analysis in analyses:
+        categories = analysis.get("kategoriler", {})
+        for category in CATEGORIES:
+            sentiment = categories.get(category, "belirtilmemiş")
+            if sentiment in distribution[category]:
+                distribution[category][sentiment] += 1
+    return distribution
+
+
+def build_user_prompt(analyses: list[dict], restaurant_name: str, ratio: float) -> str:
+    """Analiz özetini (toplam yorum, kategori dağılımı, analiz listesi) metne çevirir."""
+    summary = {
+        "restoran_adi": restaurant_name,
+        "toplam_yorum": len(analyses),
+        "negatif_yorum_orani_yuzde": round(ratio * 100, 1),
+        "kategori_dagilimi": count_category_distribution(analyses),
+        "analizler": analyses,
+    }
+    # ensure_ascii=False: Türkçe karakterler bozulmadan gönderilsin
+    return (
+        "Aşağıdaki analiz özetine göre restoran sahibi için aksiyon raporunu yaz:\n\n"
+        + json.dumps(summary, ensure_ascii=False, indent=2)
+    )
+
+
+def generate_report(analyses: list[dict], restaurant_name: str = "Restoran") -> dict:
+    """
+    Doğrulanmış analizlerden Markdown aksiyon raporu üretir.
+    Döndürür: {"secilen_skill": str, "negatif_orani": float, "rapor": str}
+    Hata olursa "rapor" boş metin olur ve hata terminale yazdırılır.
+    """
+    # Hata durumunda döndürülecek boş sonuç (şema aynı kalır)
+    empty_result = {"secilen_skill": None, "negatif_orani": 0.0, "rapor": ""}
+
+    # 1) Boş liste kontrolü
+    if not analyses:
+        print("Uyarı: Rapor için analiz listesi boş.")
+        return empty_result
+
+    # 2) API anahtarı var mı kontrol et
+    if not API_KEY:
+        print("Hata: GEMINI_API_KEY bulunamadı. .env dosyanı kontrol et.")
+        return empty_result
+
+    try:
+        # 3) Negatif orana göre doğru kılavuzu seç
+        skill_name, ratio, skill_content = select_skill(analyses)
+
+        # 4) Kılavuzu system_instruction olarak ver, analiz özetini gönder
+        client = genai.Client(api_key=API_KEY)
+        response = client.models.generate_content(
+            model=MODEL_NAME,
+            contents=build_user_prompt(analyses, restaurant_name, ratio),
+            config=types.GenerateContentConfig(
+                system_instruction=skill_content,
+                temperature=0.3,  # rapor için biraz esneklik, JSON modu YOK
+            ),
+        )
+
+        # 5) Yanıt metni boş (None) olabilir; önce bunu kontrol et
+        report_text = response.text
+        if not report_text:
+            print("Hata: Model boş bir yanıt döndürdü.")
+            return empty_result
+
+        return {
+            "secilen_skill": skill_name,
+            "negatif_orani": ratio,
+            "rapor": report_text,
+        }
+
+    except FileNotFoundError as e:
+        print(f"Dosya hatası: Skill dosyası bulunamadı. Detay: {e}")
+    except Exception as e:
+        # Ağ hatası, yanlış anahtar, yanlış model adı, 503 vb. API sorunları
+        print(f"API hatası: {e}")
+
+    return empty_result
+
+
+def run_scenario(title: str, expected_skill: str, analyses: list[dict]) -> None:
+    """Bir test senaryosunu çalıştırır: önce skill seçimini doğrular, sonra rapor üretir."""
+    print(f"\n{'=' * 60}\n{title}\n{'=' * 60}")
+
+    # Skill seçimi API çağrısı gerektirmez, önce onu doğrulayalım
+    try:
+        skill_name, ratio, _ = select_skill(analyses)
+    except FileNotFoundError as e:
+        print(f"Skill dosyası bulunamadı, test durduruldu: {e}")
+        return
+
+    ok = "✅" if skill_name == expected_skill else "❌"
+    print(f"Negatif oran: %{ratio * 100:.0f} | Beklenen: {expected_skill} | Seçilen: {skill_name} {ok}")
+
+    # Şimdi gerçek raporu üret
+    result = generate_report(analyses, restaurant_name="Lezzet Durağı")
+    if result["rapor"]:
+        print("\n" + result["rapor"])
+    else:
+        print("Rapor üretilemedi.")
+
+
+if __name__ == "__main__":
+    # Senaryo 1: Çoğu pozitif (3 yorumdan 1'i negatif -> %33, standart rapor beklenir)
+    pozitif_agirlikli = [
+        {
+            "yorum": "Yemekler harikaydı, garson çok ilgiliydi.",
+            "genel_duygu": "pozitif",
+            "kategoriler": {"yemek": "pozitif", "servis": "pozitif", "hiz": "belirtilmemiş", "fiyat": "belirtilmemiş"},
+            "ironi_suphesi": False,
+            "gerekce": "Yemek ve servis övülmüş.",
+        },
+        {
+            "yorum": "Fiyatlar uygun, siparişler hızlı geldi.",
+            "genel_duygu": "pozitif",
+            "kategoriler": {"yemek": "belirtilmemiş", "servis": "belirtilmemiş", "hiz": "pozitif", "fiyat": "pozitif"},
+            "ironi_suphesi": False,
+            "gerekce": "Hız ve fiyat olumlu.",
+        },
+        {
+            "yorum": "Tatlı biraz soğuktu ama genel olarak idare eder.",
+            "genel_duygu": "negatif",
+            "kategoriler": {"yemek": "negatif", "servis": "belirtilmemiş", "hiz": "belirtilmemiş", "fiyat": "belirtilmemiş"},
+            "ironi_suphesi": False,
+            "gerekce": "Tatlıdan memnun kalınmamış.",
+        },
+    ]
+
+    # Senaryo 2: Çoğu negatif, biri ironili (3 yorumdan 2'si negatif -> %67, kriz raporu beklenir)
+    negatif_agirlikli = [
+        {
+            "yorum": "Siparişimiz 1 saat sonra geldi, yemek soğuktu.",
+            "genel_duygu": "negatif",
+            "kategoriler": {"yemek": "negatif", "servis": "belirtilmemiş", "hiz": "negatif", "fiyat": "belirtilmemiş"},
+            "ironi_suphesi": False,
+            "gerekce": "Yavaş servis ve soğuk yemek.",
+        },
+        {
+            "yorum": "Harika bir deneyimdi, çorbamı sadece 90 dakika bekledim. Teşekkürler!",
+            "genel_duygu": "negatif",
+            "kategoriler": {"yemek": "belirtilmemiş", "servis": "negatif", "hiz": "negatif", "fiyat": "belirtilmemiş"},
+            "ironi_suphesi": True,
+            "gerekce": "İronik dille uzun bekleme şikayeti.",
+        },
+        {
+            "yorum": "Lezzet güzeldi, ortam da hoştu.",
+            "genel_duygu": "pozitif",
+            "kategoriler": {"yemek": "pozitif", "servis": "belirtilmemiş", "hiz": "belirtilmemiş", "fiyat": "belirtilmemiş"},
+            "ironi_suphesi": False,
+            "gerekce": "Lezzet beğenilmiş.",
+        },
+    ]
+
+    run_scenario("SENARYO 1: Çoğu pozitif", "standard_report", pozitif_agirlikli)
+    run_scenario("SENARYO 2: Çoğu negatif (biri ironili)", "crisis_report", negatif_agirlikli)

@@ -14,7 +14,7 @@ from google import genai
 from google.genai import types
 
 # Kullanılacak model adı (değiştirmek istersen sadece burayı düzenle)
-MODEL_NAME = "gemini-4-hydrogen"
+MODEL_NAME = "gemini-3.8-flash"
 
 # .env dosyasındaki değişkenleri yükle ve API anahtarını oku
 load_dotenv()
