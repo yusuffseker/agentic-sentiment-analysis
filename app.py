@@ -4,6 +4,7 @@ app.py — Agentic Restoran Yorum Analizi (Streamlit arayüzü)
 Bu dosya Gemini API'yi DOĞRUDAN çağırmaz. Sadece şunları kullanır:
   - tools.py        : yorum yükleme/temizleme araçları
   - orchestrator.py : 3 ajanlı pipeline (Analist <-> Denetçi -> Danışman)
+  - database.py     : Supabase'e analiz kaydı ve geçmiş analizlerin okunması
 
 Çalıştırmak için:  streamlit run app.py
 
@@ -12,6 +13,7 @@ değerini 0.0-1.0 arası ONDALIK sayı olarak döndürür (0.40 = %40).
 Ekranda göstermek için 100 ile çarpıyoruz (format_percent fonksiyonu).
 """
 
+import logging
 import os
 import sys
 
@@ -21,6 +23,8 @@ import streamlit as st
 from config import get_model_name
 from orchestrator import run_analysis_pipeline
 from tools import load_reviews_from_csv, load_reviews_from_text, load_sample_restaurants
+
+logger = logging.getLogger(__name__)
 
 # Terminal çıktısı (ajan logları) anında görünsün diye satır satır boşalt
 if hasattr(sys.stdout, "reconfigure"):
@@ -33,15 +37,25 @@ def bridge_secrets_to_environ() -> None:
     ajanlar anahtarı ve model adını os.environ üzerinden okuduğu için her yerde çalışır.
     Yerelde secrets.toml yoksa sessizce geçilir ve .env dosyası kullanılır.
     """
-    for key in ("GEMINI_API_KEY", "GEMINI_MODEL"):
+    for key in ("GEMINI_API_KEY", "GEMINI_MODEL", "SUPABASE_URL", "SUPABASE_KEY"):
         try:
             if key in st.secrets:
                 os.environ[key] = str(st.secrets[key])
-        except Exception:
+        except FileNotFoundError:
             pass  # secrets.toml yok: .env değerleri geçerli
 
 
 bridge_secrets_to_environ()
+
+# database.py, SUPABASE_* değişkenlerini köprü çalıştıktan SONRA okumalı; bu yüzden
+# bu içe aktarma bilerek burada yapılıyor.
+from database import (  # noqa: E402
+    analiz_detayi_getir,
+    analiz_kaydet,
+    analiz_sil,
+    db_aktif_mi,
+    gecmis_analizleri_getir,
+)
 
 # Sayfa ayarı
 st.set_page_config(page_title="Agentic Restoran Analizi", layout="wide")
@@ -53,6 +67,16 @@ SOURCE_SAMPLE = "Örnek Restoran Seç"
 SOURCE_TEXT = "Metin Yapıştır"
 SOURCE_CSV = "CSV Yükle"
 
+# Restoran adı boş bırakılırsa kullanılacak varsayılan adlar (kaynağa göre)
+DEFAULT_RESTAURANT_NAMES = {
+    SOURCE_SAMPLE: "Örnek Restoran",
+    SOURCE_TEXT: "Adsız Restoran (Metin)",
+    SOURCE_CSV: "Adsız Restoran (CSV)",
+}
+
+# Veritabanındaki UTC zaman damgaları ekranda bu saat dilimine çevrilir
+DISPLAY_TIMEZONE = "Europe/Istanbul"
+
 
 # ----------------------------------------------------------------------------
 # Yardımcı fonksiyonlar
@@ -60,6 +84,86 @@ SOURCE_CSV = "CSV Yükle"
 def format_percent(ratio: float) -> str:
     """0.0-1.0 arası oranı '%38.5' gibi yüzde metnine çevirir."""
     return f"%{ratio * 100:.1f}"
+
+
+def safe_db_active() -> bool:
+    """Veritabanı hazır mı? Yapılandırma hatası olursa uygulama çökmesin diye False döner."""
+    try:
+        return db_aktif_mi()
+    except Exception as error:  # bilinçli geniş yakalama: veritabanı opsiyoneldir
+        logger.warning("Veritabanı yapılandırması okunamadı: %s", error)
+        return False
+
+
+@st.cache_data(ttl=60, show_spinner=False)
+def fetch_history(limit: int = 20) -> list[dict]:
+    """Geçmiş analiz listesini 60 saniye önbelleğe alır (her tıklamada sorgu atılmasın)."""
+    return gecmis_analizleri_getir(limit=limit)
+
+
+@st.cache_data(ttl=300, show_spinner=False)
+def fetch_analysis_details(analysis_id: int) -> list[dict]:
+    """Bir analizin yorum detaylarını önbelleğe alarak getirir."""
+    return analiz_detayi_getir(analysis_id)
+
+
+def save_result_to_database(result: dict) -> tuple[str, str]:
+    """
+    Pipeline sonucunu Supabase'e kaydeder. Döndürür: (seviye, mesaj)
+    seviye: 'success' | 'warning' | 'info'. Hata olsa bile istisna fırlatmaz,
+    böylece veritabanı sorunu ana analiz ekranını bozmaz.
+    """
+    try:
+        if not safe_db_active():
+            return "info", "Veritabanı pasif olduğu için bu analiz kaydedilmedi."
+
+        advisor = result["danisman"]
+        # Analiz ya da rapor üretilemediyse (örn. kota hatası) yarım sonucu kaydetme
+        if not result["analizler"] or not advisor["rapor"] or advisor.get("hata"):
+            return "info", "Analiz tamamlanamadığı için veritabanına kaydedilmedi."
+
+        analysis_id = analiz_kaydet(
+            restoran_adi=result["restoran"],
+            model_adi=get_model_name(),
+            toplam_yorum=result["metrikler"]["toplam_yorum"],
+            negatif_orani=result["metrikler"]["negatif_orani"],  # 0.0-1.0 ondalık
+            secilen_skill=advisor["secilen_skill"],
+            rapor_metni=advisor["rapor"],
+            yorum_sonuclari=result["analizler"],
+        )
+        fetch_history.clear()  # yeni kayıt Geçmiş Analizler listesinde hemen görünsün
+        return "success", f"✅ Analiz veritabanına kaydedildi (ID: {analysis_id})."
+    except Exception as error:
+        return "warning", f"Analiz veritabanına kaydedilemedi (sonuçlar ekranda görünmeye devam ediyor): {error}"
+
+
+def format_history_date(value: str) -> str:
+    """Supabase'in UTC zaman damgasını '12.12.2026 19:42' biçiminde yerel saate çevirir."""
+    try:
+        parsed = pd.to_datetime(value, utc=True)
+        return parsed.tz_convert(DISPLAY_TIMEZONE).strftime("%d.%m.%Y %H:%M")
+    except (ValueError, TypeError, KeyError):
+        # Çözümlenemeyen tarih (ValueError/TypeError) veya bilinmeyen saat dilimi (KeyError)
+        return str(value)
+
+
+def build_history_dataframe(records: list[dict]) -> pd.DataFrame:
+    """analizler tablosundan gelen kayıtları 'Geçmiş Analizler' tablosuna çevirir."""
+    rows = []
+    for record in records:
+        skill = str(record.get("secilen_skill") or "")  # None gelirse boş metin
+        rows.append(
+            {
+                "Tarih": format_history_date(record.get("created_at", "")),
+                "Restoran": record.get("restoran_adi", ""),
+                "Yorum Sayısı": record.get("toplam_yorum", 0),
+                # Veritabanında 0.0-1.0 ondalık olarak durur; burada yüzdeye çevrilir
+                "Negatif Oranı": format_percent(float(record.get("negatif_orani") or 0)),
+                "Skill": SKILL_LABELS.get(skill, skill or "—"),
+                "Model": record.get("model_adi", ""),
+            }
+        )
+    return pd.DataFrame(rows)
 
 
 @st.cache_data
@@ -115,13 +219,17 @@ def render_sidebar() -> tuple[list[str], str, int, bool]:
 
     elif source == SOURCE_TEXT:
         # 2) Her satıra bir yorum yapıştır
-        restaurant_name = st.sidebar.text_input("Restoran adı", value="Restoranım")
+        restaurant_name = st.sidebar.text_input(
+            "Restoran adı (isteğe bağlı)", placeholder="Örn: Lezzet Durağı", key="ad_metin"
+        )
         raw_text = st.sidebar.text_area("Yorumlar (her satıra bir yorum)", height=200)
         reviews = load_reviews_from_text(raw_text)
 
     else:
         # 3) CSV dosyası yükle
-        restaurant_name = st.sidebar.text_input("Restoran adı", value="Restoranım")
+        restaurant_name = st.sidebar.text_input(
+            "Restoran adı (isteğe bağlı)", placeholder="Örn: Lezzet Durağı", key="ad_csv"
+        )
         uploaded_file = st.sidebar.file_uploader("CSV dosyası", type=["csv"])
         if uploaded_file is not None:
             try:
@@ -129,8 +237,8 @@ def render_sidebar() -> tuple[list[str], str, int, bool]:
             except Exception as error:
                 st.sidebar.error(f"CSV okunamadı: {error}")
 
-    # Boş ad girilirse varsayılan ada dön
-    restaurant_name = restaurant_name.strip() or "Restoranım"
+    # Ad boş bırakıldıysa kaynağa göre varsayılan adı kullan
+    restaurant_name = restaurant_name.strip() or DEFAULT_RESTAURANT_NAMES[source]
 
     # Kaç yorum hazır olduğunu göster (temizlik sonrası)
     st.sidebar.caption(f"📝 Analize hazır yorum sayısı: {len(reviews)}")
@@ -143,6 +251,7 @@ def render_sidebar() -> tuple[list[str], str, int, bool]:
     )
     # Menünün en altında aktif model adını göster
     st.sidebar.caption(f"🤖 Model: {get_model_name()}")
+    st.sidebar.caption(f"🗄️ Veritabanı: {'Bağlı' if safe_db_active() else 'Pasif'}")
 
     return reviews, restaurant_name, max_retries, start_clicked
 
@@ -253,6 +362,101 @@ def render_history_tab(result: dict) -> None:
             )
 
 
+def delete_saved_analysis(analysis_id: int) -> None:
+    """
+    'Kaydı Sil' butonunun callback'i. Kaydı siler, önbelleği temizler ve sonucu
+    session_state'e yazar. Callback bittikten sonra Streamlit sayfayı kendiliğinden yeniler.
+    """
+    try:
+        if analiz_sil(analysis_id):
+            status = ("success", f"Analiz kaydı silindi (ID: {analysis_id}).")
+        else:
+            status = ("warning", "Kayıt silinemedi: veritabanı pasif.")
+    except Exception as error:
+        status = ("warning", f"Kayıt silinemedi: {error}")
+
+    fetch_history.clear()
+    fetch_analysis_details.clear()
+    # Liste kısalacağı için eski seçimi ve onay kutusunu sıfırla
+    st.session_state.pop("gecmis_secim", None)
+    st.session_state.pop("silme_onay", None)
+    st.session_state["silme_durumu"] = status
+
+
+def render_saved_analyses_tab() -> None:
+    """Supabase'e kaydedilmiş geçmiş analizleri listeler; seçilen analizin raporunu ve yorumlarını gösterir."""
+    if not safe_db_active():
+        st.info(
+            "Veritabanı pasif. Geçmiş analizleri görmek için `.env` dosyasına "
+            "(veya Streamlit Secrets'a) SUPABASE_URL ve SUPABASE_KEY ekleyin."
+        )
+        return
+
+    # Son silme işleminin sonucu (bir kez gösterilir)
+    delete_status = st.session_state.pop("silme_durumu", None)
+    if delete_status:
+        level, message = delete_status
+        getattr(st, level)(message)
+
+    if st.button("🔄 Yenile", key="gecmis_yenile"):
+        fetch_history.clear()
+        fetch_analysis_details.clear()
+
+    try:
+        records = fetch_history()
+    except Exception as error:
+        st.warning(f"Geçmiş analizler okunamadı: {error}")
+        return
+
+    if not records:
+        st.info("Henüz kayıtlı analiz yok. Bir analiz tamamlandığında burada görünecek.")
+        return
+
+    st.dataframe(build_history_dataframe(records), hide_index=True)
+
+    # Seçilen analizin raporu ve yorum detayları
+    st.subheader("Analiz detayı")
+    selected_index = st.selectbox(
+        "Detayını görmek için bir analiz seç",
+        list(range(len(records))),
+        format_func=lambda i: f"{format_history_date(records[i].get('created_at', ''))} — {records[i].get('restoran_adi', '')}",
+        key="gecmis_secim",
+    )
+    selected = records[selected_index]
+
+    # Silme geri alınamaz: önce onay kutusu işaretlenmeden buton pasif kalır
+    confirm_delete = st.checkbox("Bu kaydı silmek istediğimi onaylıyorum", key="silme_onay")
+    st.button(
+        "🗑️ Kaydı Sil",
+        key="silme_butonu",
+        on_click=delete_saved_analysis,
+        args=(selected["id"],),
+        disabled=not confirm_delete,
+    )
+
+    st.markdown(selected.get("rapor_metni") or "_Bu analiz için rapor metni kaydedilmemiş._")
+
+    try:
+        rows = fetch_analysis_details(selected["id"])
+    except Exception as error:
+        st.warning(f"Yorum detayları okunamadı: {error}")
+        return
+
+    if rows:
+        # Veritabanı satırlarını, Yorum Detayları sekmesindeki tabloyla aynı biçime çevir
+        analyses = [
+            {
+                "yorum": row.get("yorum_metni", ""),
+                "genel_duygu": row.get("genel_duygu", ""),
+                "kategoriler": row.get("kategoriler") or {},
+                "ironi_suphesi": row.get("ironi_suphesi", False),
+            }
+            for row in rows
+        ]
+        # Gerekçe veritabanına kaydedilmediği için sütunu çıkar
+        st.dataframe(build_details_dataframe(analyses).drop(columns=["Gerekçe"]), hide_index=True)
+
+
 def render_errors(errors: list[dict]) -> None:
     """Hangi ajanın neden durduğunu gösterir; teknik ayrıntı açılır kutuda durur."""
     for error in errors:
@@ -284,8 +488,14 @@ def render_results(result: dict) -> None:
 
     render_summary_cards(result)
 
-    tab_report, tab_charts, tab_details, tab_history = st.tabs(
-        ["📝 Danışman Raporu", "📊 Grafikler & Kategoriler", "🔍 Yorum Detayları", "🕵️ Ajan Denetim Geçmişi"]
+    tab_report, tab_charts, tab_details, tab_history, tab_saved = st.tabs(
+        [
+            "📝 Danışman Raporu",
+            "📊 Grafikler & Kategoriler",
+            "🔍 Yorum Detayları",
+            "🕵️ Ajan Denetim Geçmişi",
+            "🗄️ Geçmiş Analizler",
+        ]
     )
     with tab_report:
         render_report_tab(result)
@@ -295,6 +505,8 @@ def render_results(result: dict) -> None:
         render_details_tab(result)
     with tab_history:
         render_history_tab(result)
+    with tab_saved:
+        render_saved_analyses_tab()
 
 
 # ----------------------------------------------------------------------------
@@ -313,17 +525,30 @@ def main() -> None:
 
     # Sadece butona tıklanınca pipeline çalışır
     if start_clicked:
+        st.session_state["db_status"] = None
         try:
             with st.spinner("Ajanlar çalışıyor (Analist ⇄ Denetçi → Danışman)..."):
                 st.session_state["result"] = run_analysis_pipeline(
                     reviews, restaurant_name=restaurant_name, max_retries=max_retries
                 )
+            # Analiz bitince sonucu veritabanına kaydet (sadece burada: sayfa yeniden
+            # çizilince tekrar kayıt atılmasın). Kayıt hatası ekranı bozmaz.
+            st.session_state["db_status"] = save_result_to_database(st.session_state["result"])
         except Exception as error:
             st.error(f"Pipeline çalışırken beklenmeyen bir hata oluştu: {error}")
+
+    # Son kayıt işleminin sonucu (session_state'te durduğu için sekme değişince kaybolmaz)
+    db_status = st.session_state.get("db_status")
+    if db_status:
+        level, message = db_status
+        getattr(st, level)(message)
 
     result = st.session_state["result"]
     if result is None:
         st.info("Soldan bir veri kaynağı seç ve **Analizi Başlat** butonuna bas.")
+        # Henüz analiz yapılmadıysa bile kayıtlı geçmiş analizler görülebilsin
+        st.subheader("🗄️ Geçmiş Analizler")
+        render_saved_analyses_tab()
     else:
         render_results(result)
 
