@@ -7,19 +7,42 @@ Akış:
      Analist'e geri verilir (öz-denetim / reflection döngüsü)   -> analyst.py, critic.py
   2) Doğrulanmış analizlerden kesin istatistikler hesaplanır    -> tools.py
   3) Danışman Ajan Markdown aksiyon raporu üretir               -> advisor.py
+
+Hata yönetimi: Her ajanın hatası {"ajan", "kullanici_mesaji", "teknik_detay"}
+sözlüğüne çevrilip sonuçtaki "hatalar" listesine eklenir; arayüz bunları gösterir.
 """
 
+import time
+
 from advisor import generate_report
-from analyst import analyze_reviews
+from analyst import run_analysis
 from critic import review_analyses
 from tools import calculate_metrics, clean_and_deduplicate, load_sample_restaurants
+
+# Ajan çağrıları arasında beklenecek süre (dakikalık istek limitine - RPM - takılmamak için)
+PAUSE_SECONDS = 2
 
 # Analiz yapılamadığında Danışman Ajan yerine kullanılacak güvenli varsayılan sonuç
 DEFAULT_ADVISOR_RESULT = {
     "secilen_skill": None,
     "negatif_orani": 0.0,
     "rapor": "Analiz yapılamadığı için rapor üretilemedi.",
+    "hata": None,
 }
+
+
+def wait_between_calls() -> None:
+    """İki API çağrısı arasında kısa bir süre bekler."""
+    time.sleep(PAUSE_SECONDS)
+
+
+def to_error_record(agent_name: str, error: dict) -> dict:
+    """Ajanın hata sözlüğünü, hangi ajandan geldiği bilgisiyle birlikte kayda çevirir."""
+    return {
+        "ajan": agent_name,
+        "kullanici_mesaji": error.get("kullanici_mesaji", ""),
+        "teknik_detay": error.get("teknik_detay", ""),
+    }
 
 
 def log_round(round_no: int, total_rounds: int, critique: dict) -> dict:
@@ -47,11 +70,18 @@ def run_review_loop(reviews: list[str], max_retries: int) -> dict:
     analyses: list[dict] = []
     critique: dict = {}
     history: list[dict] = []   # her turun kısa kaydı
+    errors: list[dict] = []    # bu döngüde oluşan ajan hataları
     feedback = None            # ilk turda Denetçi geri bildirimi yok
 
     for round_no in range(1, total_rounds + 1):
+        # Denetçiden sonra gelen ikinci/üçüncü Analist çağrısından önce kısa bekleme
+        if round_no > 1:
+            wait_between_calls()
+
         # 1) Analist çalışır (ilk turdan sonra Denetçinin notlarını da alır)
-        analyses = analyze_reviews(reviews, feedback=feedback)
+        analyses, analyst_error = run_analysis(reviews, feedback=feedback)
+        if analyst_error:
+            errors.append(to_error_record("Analist", analyst_error))
 
         # Analist boş liste döndüyse (API/JSON hatası) devam etmenin anlamı yok
         if not analyses:
@@ -62,20 +92,26 @@ def run_review_loop(reviews: list[str], max_retries: int) -> dict:
                 "tur_sayisi": round_no,
                 "onaylandi": False,
                 "gecmis": history,
+                "hatalar": errors,
             }
 
-        # 2) Denetçi çalışır
+        # 2) Denetçi çalışır (Analist çağrısından sonra kısa bekleme)
+        wait_between_calls()
         critique = review_analyses(analyses)
         history.append(log_round(round_no, total_rounds, critique))
+
+        # Denetçi API hatası verdiyse kaydet ve döngüyü bitir
+        if critique.get("hata"):
+            errors.append(to_error_record("Denetçi", critique["hata"]))
+            break
 
         # 3) Onaylandıysa döngü başarıyla biter
         if critique.get("onaylandi"):
             break
 
-        # Reddedildi ama düzeltilecek yorum listesi boşsa, bu büyük ihtimalle
-        # Denetçinin kendi API/JSON hatasıdır; tekrar denemek işe yaramaz.
+        # Reddedildi ama düzeltilecek yorum listesi boşsa tekrar denemek işe yaramaz
         if not critique.get("sorunlu_yorumlar"):
-            print("Denetçi sorun listesi vermedi (muhtemelen bir hata), döngü durduruluyor.")
+            print("Denetçi sorun listesi vermedi, döngü durduruluyor.")
             break
 
         # 4) Bir sonraki turda Analist'e verilecek geri bildirim
@@ -87,6 +123,7 @@ def run_review_loop(reviews: list[str], max_retries: int) -> dict:
         "tur_sayisi": len(history),
         "onaylandi": bool(critique.get("onaylandi")),
         "gecmis": history,
+        "hatalar": errors,
     }
 
 
@@ -97,6 +134,7 @@ def build_pipeline_result(
     round_count: int,
     approved: bool,
     history: list[dict],
+    errors: list[dict],
     advisor_result: dict,
 ) -> dict:
     """
@@ -112,6 +150,7 @@ def build_pipeline_result(
         "gecmis": history,
         "metrikler": calculate_metrics(analyses),   # analiz yoksa sıfırlardan oluşur
         "danisman": advisor_result,
+        "hatalar": errors,
     }
 
 
@@ -132,17 +171,21 @@ def run_analysis_pipeline(
     if not cleaned_reviews:
         print("Analiz edilecek geçerli yorum yok, pipeline durduruldu.")
         return build_pipeline_result(
-            restaurant_name, [], {}, 0, False, [], dict(DEFAULT_ADVISOR_RESULT)
+            restaurant_name, [], {}, 0, False, [], [], dict(DEFAULT_ADVISOR_RESULT)
         )
 
     # Aşama 1: Analist <-> Denetçi öz-denetim döngüsü
     loop_result = run_review_loop(cleaned_reviews, max_retries)
     analyses = loop_result["analizler"]
+    errors = loop_result["hatalar"]
 
     # Aşama 2: Danışman Ajan (analiz yoksa API'yi hiç çağırmadan varsayılanı kullan)
     if analyses:
         print("\nDanışman Ajan rapor hazırlıyor...")
+        wait_between_calls()
         advisor_result = generate_report(analyses, restaurant_name=restaurant_name)
+        if advisor_result.get("hata"):
+            errors.append(to_error_record("Danışman", advisor_result["hata"]))
     else:
         advisor_result = dict(DEFAULT_ADVISOR_RESULT)
 
@@ -153,6 +196,7 @@ def run_analysis_pipeline(
         loop_result["tur_sayisi"],
         loop_result["onaylandi"],
         loop_result["gecmis"],
+        errors,
         advisor_result,
     )
 
@@ -169,6 +213,16 @@ def print_loop_summary(result: dict) -> None:
         print(f"\nÇözülemeyen {len(kalan)} sorun kaldı:")
         for sorun in kalan:
             print(f"- Yorum #{sorun.get('sira_no')}: {sorun.get('hata')}")
+
+
+def print_errors_summary(result: dict) -> None:
+    """Pipeline sırasında oluşan ajan hatalarını terminale yazdırır."""
+    if not result["hatalar"]:
+        return
+    print("\n===== HATALAR =====")
+    for hata in result["hatalar"]:
+        print(f"[{hata['ajan']}] {hata['kullanici_mesaji']}")
+        print(f"    Teknik detay: {hata['teknik_detay']}")
 
 
 def print_metrics_summary(result: dict) -> None:
@@ -209,9 +263,10 @@ def main() -> None:
 
     # Not: load_sample_restaurants yorumları zaten temizler; pipeline ise
     # kullanıcıdan gelen ham veriye karşı ikinci bir güvence olarak tekrar temizler.
-    result = run_analysis_pipeline(reviews, restaurant_name=test_restaurant, max_retries=2)
+    result = run_analysis_pipeline(reviews, restaurant_name=test_restaurant, max_retries=1)
 
     print_loop_summary(result)
+    print_errors_summary(result)
     print_metrics_summary(result)
     print_advisor_report(result)
 

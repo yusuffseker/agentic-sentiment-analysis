@@ -14,27 +14,37 @@ Ekranda göstermek için 100 ile çarpıyoruz (format_percent fonksiyonu).
 
 import os
 import sys
+
 import pandas as pd
 import streamlit as st
 
-# Sayfa ayarı: Streamlit'te ilk çağrılan komut olmalı
-st.set_page_config(page_title="Agentic Restoran Analizi", layout="wide")
-
-# Bulut loglarının anında düşmesi için
-try:
-    sys.stdout.reconfigure(line_buffering=True)
-except Exception:
-    pass
-
-# Streamlit Cloud Secrets -> ortam değişkeni köprüsü (modül importlarından ÖNCE!)
-try:
-    if "GEMINI_API_KEY" in st.secrets:
-        os.environ["GEMINI_API_KEY"] = str(st.secrets["GEMINI_API_KEY"]).strip()
-except Exception:
-    pass
-
+from config import get_model_name
 from orchestrator import run_analysis_pipeline
 from tools import load_reviews_from_csv, load_reviews_from_text, load_sample_restaurants
+
+# Terminal çıktısı (ajan logları) anında görünsün diye satır satır boşalt
+if hasattr(sys.stdout, "reconfigure"):
+    sys.stdout.reconfigure(line_buffering=True)
+
+
+def bridge_secrets_to_environ() -> None:
+    """
+    Streamlit Secrets (örn. Streamlit Cloud) değerlerini ortam değişkenlerine aktarır;
+    ajanlar anahtarı ve model adını os.environ üzerinden okuduğu için her yerde çalışır.
+    Yerelde secrets.toml yoksa sessizce geçilir ve .env dosyası kullanılır.
+    """
+    for key in ("GEMINI_API_KEY", "GEMINI_MODEL"):
+        try:
+            if key in st.secrets:
+                os.environ[key] = str(st.secrets[key])
+        except Exception:
+            pass  # secrets.toml yok: .env değerleri geçerli
+
+
+bridge_secrets_to_environ()
+
+# Sayfa ayarı
+st.set_page_config(page_title="Agentic Restoran Analizi", layout="wide")
 
 # Ekranda gösterilecek okunaklı adlar
 SKILL_LABELS = {"standard_report": "Standart Rapor", "crisis_report": "Kriz Raporu"}
@@ -125,12 +135,15 @@ def render_sidebar() -> tuple[list[str], str, int, bool]:
     # Kaç yorum hazır olduğunu göster (temizlik sonrası)
     st.sidebar.caption(f"📝 Analize hazır yorum sayısı: {len(reviews)}")
 
-    max_retries = st.sidebar.slider("Denetim tur sınırı (max_retries)", 1, 3, 2)
+    max_retries = st.sidebar.slider("Denetim tur sınırı (max_retries)", 1, 3, 1)
 
     # Yorum yoksa buton pasif olsun
     start_clicked = st.sidebar.button(
         "🚀 Analizi Başlat", type="primary", disabled=not reviews
     )
+    # Menünün en altında aktif model adını göster
+    st.sidebar.caption(f"🤖 Model: {get_model_name()}")
+
     return reviews, restaurant_name, max_retries, start_clicked
 
 
@@ -155,6 +168,11 @@ def render_report_tab(result: dict) -> None:
     advisor = result["danisman"]
     skill = advisor["secilen_skill"]
     ratio_text = format_percent(result["metrikler"]["negatif_orani"])
+
+    # Danışman hata verdiyse rapor boş gelir; sebebi sayfanın üstündeki hata kutusunda yazar
+    if not advisor["rapor"]:
+        st.warning("Danışman raporu üretilemedi. Nedeni sayfanın üstündeki hata mesajında yazıyor.")
+        return
 
     # Skill'e göre renkli bilgi kutusu
     if skill == "crisis_report":
@@ -235,13 +253,26 @@ def render_history_tab(result: dict) -> None:
             )
 
 
+def render_errors(errors: list[dict]) -> None:
+    """Hangi ajanın neden durduğunu gösterir; teknik ayrıntı açılır kutuda durur."""
+    for error in errors:
+        st.error(f"**{error['ajan']} Ajanı durdu:** {error['kullanici_mesaji']}")
+        with st.expander("Teknik hata detayı"):
+            st.code(error["teknik_detay"])
+
+
 def render_results(result: dict) -> None:
-    """Pipeline sonucunu (özet kartları + 4 sekme) ekrana çizer."""
+    """Pipeline sonucunu (hatalar + özet kartları + 4 sekme) ekrana çizer."""
     st.subheader(f"📍 {result['restoran']}")
 
-    # Hiç analiz üretilemediyse (örn. API hatası) sadece bilgi ver
+    # Önce ajan hataları: ekran sessizce boş kalmasın, sebep doğrudan görünsün
+    errors = result.get("hatalar") or []
+    render_errors(errors)
+
+    # Hiç analiz üretilemediyse (örn. Analist kota hatası) devam etme
     if not result["analizler"]:
-        st.error(result["danisman"]["rapor"])
+        if not errors:
+            st.error(result["danisman"]["rapor"])
         return
 
     # Denetçi tam onay vermediyse kullanıcıyı uyar

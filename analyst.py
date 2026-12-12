@@ -8,16 +8,10 @@ yemek / servis / hız / fiyat kırılımlarıyla birlikte saf JSON olarak dönd�
 import json
 import os
 
-from dotenv import load_dotenv
 from google import genai
 from google.genai import types
 
-# Kullanılacak model adı (değiştirmek istersen sadece burayı düzenle)
-MODEL_NAME = "gemini-3.8-flash"
-
-# .env dosyasındaki değişkenleri yükle ve API anahtarını oku
-load_dotenv()
-API_KEY = os.getenv("GEMINI_API_KEY")
+from config import build_error, format_api_error, get_model_name, log_error
 
 # Modele verilecek talimat: ne yapacağını ve çıktı şemasını anlatır
 SYSTEM_PROMPT = """
@@ -82,28 +76,34 @@ def build_user_prompt(reviews: list[str], feedback: dict | None = None) -> str:
     return prompt
 
 
-def analyze_reviews(reviews: list[str], feedback: dict | None = None) -> list[dict]:
+def run_analysis(reviews: list[str], feedback: dict | None = None) -> tuple[list[dict], dict | None]:
     """
     Yorumları tek bir API çağrısıyla analiz eder.
     feedback: Denetçi Ajanın önceki analizi reddettiğinde verdiği sonuç (ilk turda None).
-    Başarılıysa analiz sözlüklerinden oluşan bir liste, hata olursa boş liste döner.
+    Döndürür: (analizler, hata). Başarılıysa hata None, başarısızsa analizler boş liste
+    ve hata {"kullanici_mesaji": ..., "teknik_detay": ...} sözlüğüdür.
     """
+
+    def fail(error: dict) -> tuple[list[dict], dict]:
+        """Hatayı terminale yazdırıp (boş liste, hata) çiftini döndürür."""
+        log_error("Analist", error)
+        return [], error
+
     # 1) Boş yorumları filtrele
     cleaned = clean_reviews(reviews)
     if not cleaned:
-        print("Uyarı: Analiz edilecek geçerli yorum bulunamadı.")
-        return []
+        return fail(build_error("Analiz edilecek geçerli yorum bulunamadı."))
 
-    # 2) API anahtarı var mı kontrol et
-    if not API_KEY:
-        print("Hata: GEMINI_API_KEY bulunamadı. .env dosyanı kontrol et.")
-        return []
+    # 2) API anahtarı var mı kontrol et (çağrı anında okunur: Streamlit Secrets de çalışsın)
+    api_key = os.getenv("GEMINI_API_KEY")
+    if not api_key:
+        return fail(format_api_error(ValueError("GEMINI_API_KEY bulunamadı.")))
 
     try:
         # 3) İstemciyi oluştur ve tek seferde (batch) tüm yorumları gönder
-        client = genai.Client(api_key=API_KEY)
+        client = genai.Client(api_key=api_key)
         response = client.models.generate_content(
-            model=MODEL_NAME,
+            model=get_model_name(),
             contents=build_user_prompt(cleaned, feedback),
             config=types.GenerateContentConfig(
                 system_instruction=SYSTEM_PROMPT,
@@ -115,26 +115,31 @@ def analyze_reviews(reviews: list[str], feedback: dict | None = None) -> list[di
         # 4) Yanıt metni boş (None) olabilir; önce bunu kontrol et
         raw_text = response.text
         if not raw_text:
-            print("Hata: Model boş bir yanıt döndürdü.")
-            return []
+            return fail(build_error("Model boş bir yanıt döndürdü."))
 
         # 5) Gelen metni JSON'a çevir
         results = json.loads(raw_text)
 
-        # 6) Beklenen formatta mı? (liste olmalı)
-        if not isinstance(results, list):
-            print("Hata: Model liste yerine farklı bir JSON formatı döndürdü.")
-            return []
+        # 6) Beklenen formatta mı? (dolu bir liste olmalı)
+        if not isinstance(results, list) or not results:
+            return fail(build_error("Model beklenen formatta (dolu bir liste) yanıt döndürmedi."))
 
-        return results
+        return results, None
 
     except json.JSONDecodeError as e:
-        print(f"JSON hatası: Model geçerli bir JSON döndürmedi. Detay: {e}")
+        return fail(build_error("Model geçerli bir JSON döndürmedi.", str(e)))
     except Exception as e:
-        # Ağ hatası, yanlış anahtar, yanlış model adı vb. API sorunları
-        print(f"API hatası: {e}")
+        # Kota (429), yoğunluk (503), geçersiz anahtar, ağ hatası vb.
+        return fail(format_api_error(e))
 
-    return []
+
+def analyze_reviews(reviews: list[str], feedback: dict | None = None) -> list[dict]:
+    """
+    run_analysis'in basit hali: sadece analiz listesini döndürür (hata olursa boş liste).
+    Hata ayrıntısına ihtiyaç duyan kod (orchestrator) run_analysis'i kullanır.
+    """
+    analyses, _ = run_analysis(reviews, feedback)
+    return analyses
 
 
 def print_results(results: list[dict]) -> None:

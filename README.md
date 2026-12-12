@@ -56,6 +56,7 @@ Proje bilinçli olarak LangChain, CrewAI gibi bir framework kullanmaz. Ajan mant
 | Dosya | Görev |
 |---|---|
 | `orchestrator.py` | Tüm akışı yönetir: yorumları temizler, Analist ⇄ Denetçi döngüsünü çalıştırır (en fazla `max_retries` düzeltme turu), metrikleri hesaplar ve Danışmanı çağırır. Her turu `gecmis` listesinde kaydeder. |
+| `config.py` | Ortak ayarlar: aktif model adı (`GEMINI_MODEL` ortam değişkeni, yoksa `DEFAULT_MODEL`) ve API hatalarını (429, 503, geçersiz anahtar vb.) okunaklı Türkçe mesajlara çeviren `format_api_error`. |
 | `tools.py` | API çağrısı yapmayan veri araçları: metin ve CSV yükleme, boş/kopya yorum temizliği, örnek veri setini okuma ve `calculate_metrics` ile deterministik istatistikler. Sadece standart kütüphane kullanır. |
 | `app.py` | Streamlit arayüzü. Gemini API'yi doğrudan çağırmaz, yalnızca `tools.py` ve `orchestrator.py` fonksiyonlarını kullanır. Sonucu `st.session_state` içinde saklar, böylece filtre ve sekme değişimleri API'yi tekrar çağırmaz. |
 
@@ -79,13 +80,14 @@ agentic-sentiment-analysis/
 ├── skills/
 │   ├── crisis_report.md       # Negatif oran >= %40 için rapor kılavuzu
 │   └── standard_report.md     # Negatif oran < %40 için rapor kılavuzu
-├── .env.example               # Ortam değişkeni şablonu
+├── .env.example               # Ortam değişkeni şablonu (GEMINI_API_KEY, GEMINI_MODEL)
 ├── .gitignore
 ├── CLAUDE.md                  # Proje bağlamı ve kodlama kuralları
 ├── README.md
 ├── advisor.py                 # Danışman Ajan
 ├── analyst.py                 # Analist Ajan
 ├── app.py                     # Streamlit arayüzü
+├── config.py                  # Model adı ve API hata mesajı yardımcıları
 ├── critic.py                  # Denetçi Ajan
 ├── orchestrator.py            # 3 ajanlı pipeline
 ├── requirements.txt
@@ -137,7 +139,10 @@ Gereksinim: Python 3.10 veya üzeri ve bir [Google Gemini API anahtarı](https:/
 
    ```
    GEMINI_API_KEY=buraya_kendi_anahtarin
+   GEMINI_MODEL=kullanmak_istedigin_model_adi
    ```
+
+   `GEMINI_MODEL` boş bırakılırsa `config.py` içindeki `DEFAULT_MODEL` kullanılır.
 
 5. Arayüzü başlat:
 
@@ -165,9 +170,9 @@ python orchestrator.py   # Örnek veri setinden uçtan uca çalıştırır
 
 ## Notlar
 
-- Kullanılan model adı, `analyst.py`, `critic.py` ve `advisor.py` dosyalarının başındaki `MODEL_NAME` sabitinde tanımlıdır; değiştirmek için üç dosyada da aynı değeri güncelle.
+- Model adı tek bir yerden yönetilir: `GEMINI_MODEL` ortam değişkeni (`.env` veya Streamlit Secrets), yoksa `config.py` içindeki `DEFAULT_MODEL`. Aktif model arayüzde sol menünün altında görünür.
 - Tek bir analiz, `max_retries` değerine bağlı olarak en az 3, en fazla `2 × (max_retries + 1) + 1` API çağrısı yapar.
-- API çağrılarında otomatik yeniden deneme yoktur. Model yoğunluğu nedeniyle `503` hatası alınırsa analizi tekrar başlatmak gerekir.
+- Dakikalık istek limitine takılmamak için ajan çağrıları arasında 2 saniye beklenir. Otomatik yeniden deneme yoktur: kota (`429`) veya yoğunluk (`503`) hatalarında ilgili ajan durur, hata ve teknik detayı arayüzde gösterilir ve analiz elle yeniden başlatılır. Ücretsiz kotayı korumak için denetim tur sınırı varsayılan olarak 1'dir.
 - `negatif_orani` değerleri kod içinde 0.0–1.0 arası ondalık sayıdır (`0.40` = %40); arayüzde yüzde olarak gösterilir.
 
 ## Teknolojiler

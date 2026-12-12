@@ -9,16 +9,10 @@ arasındaki çelişkileri ve gerekçe uyumsuzluklarını yakalar.
 import json
 import os
 
-from dotenv import load_dotenv
 from google import genai
 from google.genai import types
 
-# Kullanılacak model adı (değiştirmek istersen sadece burayı düzenle)
-MODEL_NAME = "gemini-3.8-flash"
-
-# .env dosyasındaki değişkenleri yükle ve API anahtarını oku
-load_dotenv()
-API_KEY = os.getenv("GEMINI_API_KEY")
+from config import build_error, format_api_error, get_model_name, log_error
 
 # Modele verilecek talimat: neyi denetleyeceğini ve çıktı şemasını anlatır
 SYSTEM_PROMPT = """
@@ -54,12 +48,17 @@ Kurallar:
 """
 
 
-def build_error_result(message: str) -> dict:
-    """Hata durumunda, normal çıktıyla aynı şekle sahip bir sonuç üretir."""
+def build_error_result(error: dict) -> dict:
+    """
+    Hata durumunda, normal çıktıyla aynı şekle sahip bir sonuç üretir.
+    Hata ayrıntısı "hata" anahtarında taşınır (başarılı sonuçlarda "hata" None'dır).
+    """
+    log_error("Denetçi", error)
     return {
         "onaylandi": False,
-        "genel_not": message,
+        "genel_not": error["kullanici_mesaji"],
         "sorunlu_yorumlar": [],
+        "hata": error,
     }
 
 
@@ -75,21 +74,22 @@ def build_user_prompt(analyses: list[dict]) -> str:
 def review_analyses(analyses: list[dict]) -> dict:
     """
     Analist Ajanın çıktısını denetler ve şu şemada bir sözlük döndürür:
-    {"onaylandi": bool, "genel_not": str, "sorunlu_yorumlar": list}
+    {"onaylandi": bool, "genel_not": str, "sorunlu_yorumlar": list, "hata": dict | None}
     """
     # 1) Boş liste kontrolü
     if not analyses:
-        return build_error_result("Denetlenecek analiz bulunamadı (liste boş).")
+        return build_error_result(build_error("Denetlenecek analiz bulunamadı (liste boş)."))
 
-    # 2) API anahtarı var mı kontrol et
-    if not API_KEY:
-        return build_error_result("GEMINI_API_KEY bulunamadı. .env dosyanı kontrol et.")
+    # 2) API anahtarı var mı kontrol et (çağrı anında okunur: Streamlit Secrets de çalışsın)
+    api_key = os.getenv("GEMINI_API_KEY")
+    if not api_key:
+        return build_error_result(format_api_error(ValueError("GEMINI_API_KEY bulunamadı.")))
 
     try:
         # 3) İstemciyi oluştur ve tüm analizleri tek çağrıda (batch) gönder
-        client = genai.Client(api_key=API_KEY)
+        client = genai.Client(api_key=api_key)
         response = client.models.generate_content(
-            model=MODEL_NAME,
+            model=get_model_name(),
             contents=build_user_prompt(analyses),
             config=types.GenerateContentConfig(
                 system_instruction=SYSTEM_PROMPT,
@@ -101,7 +101,7 @@ def review_analyses(analyses: list[dict]) -> dict:
         # 4) Yanıt metni boş (None) olabilir; önce bunu kontrol et
         raw_text = response.text
         if not raw_text:
-            return build_error_result("Model boş bir yanıt döndürdü.")
+            return build_error_result(build_error("Model boş bir yanıt döndürdü."))
 
         # 5) Gelen metni JSON'a çevir
         result = json.loads(raw_text)
@@ -109,15 +109,16 @@ def review_analyses(analyses: list[dict]) -> dict:
         # 6) Beklenen formatta mı? (nesne olmalı ve gerekli anahtarlar bulunmalı)
         required_keys = {"onaylandi", "genel_not", "sorunlu_yorumlar"}
         if not isinstance(result, dict) or not required_keys.issubset(result):
-            return build_error_result("Model beklenen formatta bir yanıt döndürmedi.")
+            return build_error_result(build_error("Model beklenen formatta bir yanıt döndürmedi."))
 
+        result["hata"] = None  # başarılı sonuçta da aynı anahtar bulunsun
         return result
 
     except json.JSONDecodeError as e:
-        return build_error_result(f"JSON hatası: Model geçerli bir JSON döndürmedi. Detay: {e}")
+        return build_error_result(build_error("Model geçerli bir JSON döndürmedi.", str(e)))
     except Exception as e:
-        # Ağ hatası, yanlış anahtar, yanlış model adı vb. API sorunları
-        return build_error_result(f"API hatası: {e}")
+        # Kota (429), yoğunluk (503), geçersiz anahtar, ağ hatası vb.
+        return build_error_result(format_api_error(e))
 
 
 def print_critique(critique: dict) -> None:
