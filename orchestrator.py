@@ -1,13 +1,22 @@
 """
-orchestrator.py — Ajanları birbirine bağlayan öz-denetim (reflection) döngüsü
+orchestrator.py — 3 ajanı uçtan uca birleştiren pipeline
 
 Akış:
-  Analist analiz eder -> Denetçi kontrol eder -> hata varsa Denetçinin notları
-  Analist'e geri verilir -> Analist düzeltir -> ... (en fazla max_retries kez)
+  1) Analist analiz eder -> Denetçi kontrol eder -> hata varsa Denetçinin notları
+     Analist'e geri verilir (öz-denetim / reflection döngüsü, en fazla max_retries kez)
+  2) Doğrulanmış analizler Danışman Ajana verilir -> Markdown aksiyon raporu üretilir
 """
 
+from advisor import generate_report
 from analyst import analyze_reviews
 from critic import review_analyses
+
+# Analiz yapılamadığında Danışman Ajan yerine kullanılacak güvenli varsayılan sonuç
+DEFAULT_ADVISOR_RESULT = {
+    "secilen_skill": None,
+    "negatif_orani": 0.0,
+    "rapor": "Analiz yapılamadığı için rapor üretilemedi.",
+}
 
 
 def log_round(round_no: int, total_rounds: int, critique: dict) -> dict:
@@ -26,9 +35,9 @@ def log_round(round_no: int, total_rounds: int, critique: dict) -> dict:
     return record
 
 
-def run_analysis_pipeline(reviews: list[str], max_retries: int = 2) -> dict:
+def run_review_loop(reviews: list[str], max_retries: int) -> dict:
     """
-    Analist ve Denetçi ajanları öz-denetim döngüsüyle çalıştırır.
+    Analist <-> Denetçi öz-denetim döngüsünü çalıştırır.
     En fazla (1 ilk deneme + max_retries düzeltme) tur döner.
     """
     total_rounds = max_retries + 1
@@ -78,9 +87,40 @@ def run_analysis_pipeline(reviews: list[str], max_retries: int = 2) -> dict:
     }
 
 
-def print_summary(result: dict) -> None:
-    """Pipeline sonucunu terminalde okunaklı şekilde özetler."""
-    print("\n===== ÖZET =====")
+def run_analysis_pipeline(
+    reviews: list[str],
+    restaurant_name: str = "Örnek Restoran",
+    max_retries: int = 2,
+) -> dict:
+    """
+    Üç ajanı sırayla çalıştırır: Analist <-> Denetçi döngüsü, ardından Danışman.
+    """
+    # Aşama 1: Analist <-> Denetçi öz-denetim döngüsü
+    loop_result = run_review_loop(reviews, max_retries)
+    analyses = loop_result["analizler"]
+
+    # Aşama 2: Danışman Ajan (analiz yoksa API'yi hiç çağırmadan varsayılanı kullan)
+    if analyses:
+        print("\nDanışman Ajan rapor hazırlıyor...")
+        advisor_result = generate_report(analyses, restaurant_name=restaurant_name)
+    else:
+        advisor_result = dict(DEFAULT_ADVISOR_RESULT)
+
+    return {
+        "restoran": restaurant_name,
+        "analizler": analyses,
+        "denetim": loop_result["denetim"],
+        "tur_sayisi": loop_result["tur_sayisi"],
+        "onaylandi": loop_result["onaylandi"],
+        "gecmis": loop_result["gecmis"],
+        "danisman": advisor_result,
+    }
+
+
+def print_loop_summary(result: dict) -> None:
+    """Analist <-> Denetçi döngüsünün özetini terminale yazdırır."""
+    print("\n===== DENETİM DÖNGÜSÜ ÖZETİ =====")
+    print(f"Restoran   : {result['restoran']}")
     print(f"Tur sayısı : {result['tur_sayisi']}")
     print(f"Onay durumu: {'Onaylandı ✅' if result['onaylandi'] else 'Onaylanmadı ❌'}")
 
@@ -100,6 +140,15 @@ def print_summary(result: dict) -> None:
             print(f"- Yorum #{sorun.get('sira_no')}: {sorun.get('hata')}")
 
 
+def print_advisor_report(result: dict) -> None:
+    """Danışman Ajanın seçtiği skill'i, negatif oranı ve Markdown raporu yazdırır."""
+    danisman = result["danisman"]
+    print("\n===== DANIŞMAN RAPORU =====")
+    print(f"Seçilen skill : {danisman['secilen_skill']}")
+    print(f"Negatif oran  : %{danisman['negatif_orani'] * 100:.0f}")
+    print("\n" + danisman["rapor"])
+
+
 if __name__ == "__main__":
     # Dört zorlayıcı yorum: ince ironi, karışık duygu, net negatif ve net pozitif
     ornek_yorumlar = [
@@ -112,5 +161,10 @@ if __name__ == "__main__":
         "Personel güler yüzlü, siparişler hızlı geldi ve fiyatlar çok uygun. Herkese tavsiye ederim.",
     ]
 
-    sonuc = run_analysis_pipeline(ornek_yorumlar, max_retries=2)
-    print_summary(sonuc)
+    sonuc = run_analysis_pipeline(
+        ornek_yorumlar,
+        restaurant_name="Lezzet Durağı",
+        max_retries=2,
+    )
+    print_loop_summary(sonuc)
+    print_advisor_report(sonuc)
