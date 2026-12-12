@@ -12,14 +12,29 @@ değerini 0.0-1.0 arası ONDALIK sayı olarak döndürür (0.40 = %40).
 Ekranda göstermek için 100 ile çarpıyoruz (format_percent fonksiyonu).
 """
 
+import os
+import sys
 import pandas as pd
 import streamlit as st
 
-from orchestrator import run_analysis_pipeline
-from tools import load_reviews_from_csv, load_reviews_from_text, load_sample_restaurants
-
 # Sayfa ayarı: Streamlit'te ilk çağrılan komut olmalı
 st.set_page_config(page_title="Agentic Restoran Analizi", layout="wide")
+
+# Bulut loglarının anında düşmesi için
+try:
+    sys.stdout.reconfigure(line_buffering=True)
+except Exception:
+    pass
+
+# Streamlit Cloud Secrets -> ortam değişkeni köprüsü (modül importlarından ÖNCE!)
+try:
+    if "GEMINI_API_KEY" in st.secrets:
+        os.environ["GEMINI_API_KEY"] = str(st.secrets["GEMINI_API_KEY"]).strip()
+except Exception:
+    pass
+
+from orchestrator import run_analysis_pipeline
+from tools import load_reviews_from_csv, load_reviews_from_text, load_sample_restaurants
 
 # Ekranda gösterilecek okunaklı adlar
 SKILL_LABELS = {"standard_report": "Standart Rapor", "crisis_report": "Kriz Raporu"}
