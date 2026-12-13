@@ -3,3 +3,4 @@ python-dotenv
 streamlit
 supabase
 pandas
+streamlit-cookies-controller

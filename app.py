@@ -17,9 +17,11 @@ Ekranda göstermek için 100 ile çarpıyoruz (format_percent fonksiyonu).
 import logging
 import os
 import sys
+import uuid
 
 import pandas as pd
 import streamlit as st
+from streamlit_cookies_controller import CookieController
 
 from config import get_model_name
 from orchestrator import run_analysis_pipeline
@@ -99,6 +101,62 @@ def format_percent(ratio: float) -> str:
     return f"%{ratio * 100:.1f}"
 
 
+# Tarayıcı kimliği çerezi: aynı tarayıcıyı tanımak için (üyelik gerektirmez)
+CLIENT_ID_COOKIE = "agentic_client_id"
+CLIENT_ID_MAX_AGE = 60 * 60 * 24 * 365  # 1 yıl (saniye)
+
+
+def _valid_client_id(value) -> str:
+    """Çerez değeri bizim ürettiğimiz bir UUID ise döndürür, değilse boş metin."""
+    try:
+        return str(uuid.UUID(str(value)))
+    except (ValueError, AttributeError, TypeError):
+        return ""
+
+
+def get_client_id() -> str:
+    """
+    Bu tarayıcının kimliğini döndürür (geçmiş izolasyonu için). Sırayla:
+      1) st.session_state (bu oturumda zaten biliniyorsa)
+      2) st.context.cookies: SENKRON okunur, ilk render'da bile mevcut çerezi görür;
+         böylece var olan çerezin üzerine yanlışlıkla yeni kimlik yazılmaz
+      3) CookieController (tarayıcı bileşeni); çerez yoksa yeni UUID üretip 1 yıllık çerez yazar
+    Çerezler engellenirse uygulama çökmez; kimlik sadece bu oturum boyunca geçerli olur.
+    """
+    existing = st.session_state.get("client_id")
+    if existing:
+        return existing
+
+    client_id = ""
+
+    # 2) Senkron okuma: isteğin çerezleri
+    try:
+        client_id = _valid_client_id(st.context.cookies.get(CLIENT_ID_COOKIE))
+    except Exception as error:  # bilinçli geniş yakalama: çerez opsiyoneldir
+        logger.warning("İstek çerezleri okunamadı: %s", error)
+
+    # 3) Bileşen üzerinden okuma / yeni kimlik üretip yazma
+    if not client_id:
+        controller = None
+        try:
+            controller = CookieController()
+            client_id = _valid_client_id(controller.get(CLIENT_ID_COOKIE))
+        except Exception as error:
+            logger.warning("Çerez bileşeni okunamadı: %s", error)
+
+        if not client_id:
+            client_id = str(uuid.uuid4())
+            try:
+                if controller is None:
+                    controller = CookieController()
+                controller.set(CLIENT_ID_COOKIE, client_id, max_age=CLIENT_ID_MAX_AGE)
+            except Exception as error:
+                logger.warning("Çerez yazılamadı, kimlik sadece bu oturumda geçerli: %s", error)
+
+    st.session_state["client_id"] = client_id
+    return client_id
+
+
 def safe_db_active() -> bool:
     """Veritabanı hazır mı? Yapılandırma hatası olursa uygulama çökmesin diye False döner."""
     try:
@@ -109,18 +167,21 @@ def safe_db_active() -> bool:
 
 
 @st.cache_data(ttl=60, show_spinner=False)
-def fetch_history(limit: int = 20) -> list[dict]:
-    """Geçmiş analiz listesini 60 saniye önbelleğe alır (her tıklamada sorgu atılmasın)."""
-    return gecmis_analizleri_getir(limit=limit)
+def fetch_history(client_id: str, limit: int = 20) -> list[dict]:
+    """
+    Bu tarayıcıya ait geçmiş analizleri 60 saniye önbelleğe alır. client_id önbellek
+    anahtarının parçası olduğu için farklı tarayıcıların verileri birbirine karışmaz.
+    """
+    return gecmis_analizleri_getir(client_id, limit=limit)
 
 
 @st.cache_data(ttl=300, show_spinner=False)
-def fetch_analysis_details(analysis_id: int) -> list[dict]:
-    """Bir analizin yorum detaylarını önbelleğe alarak getirir."""
-    return analiz_detayi_getir(analysis_id)
+def fetch_analysis_details(analysis_id: int, client_id: str) -> list[dict]:
+    """Bir analizin yorum detaylarını önbelleğe alarak getirir (sadece sahibi olan tarayıcıya)."""
+    return analiz_detayi_getir(analysis_id, client_id)
 
 
-def save_result_to_database(result: dict) -> tuple[str, str]:
+def save_result_to_database(result: dict, client_id: str) -> tuple[str, str]:
     """
     Pipeline sonucunu Supabase'e kaydeder. Döndürür: (seviye, mesaj)
     seviye: 'success' | 'warning' | 'info'. Hata olsa bile istisna fırlatmaz,
@@ -143,6 +204,7 @@ def save_result_to_database(result: dict) -> tuple[str, str]:
             secilen_skill=advisor["secilen_skill"],
             rapor_metni=advisor["rapor"],
             yorum_sonuclari=result["analizler"],
+            client_id=client_id,
         )
         fetch_history.clear()  # yeni kayıt Geçmiş Analizler listesinde hemen görünsün
         return "success", f"✅ Analiz veritabanına kaydedildi (ID: {analysis_id})."
@@ -479,13 +541,13 @@ def render_history_tab(result: dict) -> None:
             )
 
 
-def delete_saved_analysis(analysis_id: int) -> None:
+def delete_saved_analysis(analysis_id: int, client_id: str) -> None:
     """
     'Kaydı Sil' butonunun callback'i. Kaydı siler, önbelleği temizler ve sonucu
     session_state'e yazar. Callback bittikten sonra Streamlit sayfayı kendiliğinden yeniler.
     """
     try:
-        if analiz_sil(analysis_id):
+        if analiz_sil(analysis_id, client_id):
             status = ("success", f"Analiz kaydı silindi (ID: {analysis_id}).")
         else:
             status = ("warning", "Kayıt silinemedi: veritabanı pasif.")
@@ -500,8 +562,18 @@ def delete_saved_analysis(analysis_id: int) -> None:
     st.session_state["silme_durumu"] = status
 
 
-def render_saved_analyses_tab() -> None:
-    """Supabase'e kaydedilmiş geçmiş analizleri listeler; seçilen analizin raporunu ve yorumlarını gösterir."""
+def render_saved_analyses_tab(client_id: str) -> None:
+    """Geçmiş analizler sekmesi: listeyi çizer, altına gizlilik notunu ekler."""
+    render_saved_analyses_body(client_id)
+    if safe_db_active():
+        st.caption(
+            "🔒 Kayıtlar yalnızca bu tarayıcıya özel gösterilir. "
+            "Tarayıcı çerezlerini temizlersen geçmişin sıfırlanır."
+        )
+
+
+def render_saved_analyses_body(client_id: str) -> None:
+    """Bu tarayıcıya ait kayıtlı analizleri listeler; seçilen analizin raporunu ve yorumlarını gösterir."""
     if not safe_db_active():
         st.info(
             "Veritabanı pasif. Geçmiş analizleri görmek için `.env` dosyasına "
@@ -520,7 +592,7 @@ def render_saved_analyses_tab() -> None:
         fetch_analysis_details.clear()
 
     try:
-        records = fetch_history()
+        records = fetch_history(client_id)
     except Exception as error:
         st.warning(f"Geçmiş analizler okunamadı: {error}")
         return
@@ -547,14 +619,14 @@ def render_saved_analyses_tab() -> None:
         "🗑️ Kaydı Sil",
         key="silme_butonu",
         on_click=delete_saved_analysis,
-        args=(selected["id"],),
+        args=(selected["id"], client_id),
         disabled=not confirm_delete,
     )
 
     st.markdown(selected.get("rapor_metni") or "_Bu analiz için rapor metni kaydedilmemiş._")
 
     try:
-        rows = fetch_analysis_details(selected["id"])
+        rows = fetch_analysis_details(selected["id"], client_id)
     except Exception as error:
         st.warning(f"Yorum detayları okunamadı: {error}")
         return
@@ -582,7 +654,7 @@ def render_errors(errors: list[dict]) -> None:
             st.code(error["teknik_detay"])
 
 
-def render_results(result: dict) -> None:
+def render_results(result: dict, client_id: str) -> None:
     """Pipeline sonucunu (hatalar + özet kartları + 4 sekme) ekrana çizer."""
     st.subheader(f"📍 {result['restoran']}")
 
@@ -623,7 +695,7 @@ def render_results(result: dict) -> None:
     with tab_history:
         render_history_tab(result)
     with tab_saved:
-        render_saved_analyses_tab()
+        render_saved_analyses_tab(client_id)
 
 
 # ----------------------------------------------------------------------------
@@ -634,6 +706,9 @@ def main() -> None:
     # ama pipeline (ve API çağrıları) tekrar çalışmaz.
     if "result" not in st.session_state:
         st.session_state["result"] = None
+
+    # Tarayıcı kimliği (çerez bileşeni sayfanın en üstünde, görünmez biçimde yüklenir)
+    client_id = get_client_id()
 
     st.title("🍽️ Agentic Restoran Yorum Analizi")
     st.caption("Analist ⇄ Denetçi (öz-denetim döngüsü) → Danışman: 3 ajanlı yorum analiz hattı")
@@ -650,7 +725,7 @@ def main() -> None:
                 )
             # Analiz bitince sonucu veritabanına kaydet (sadece burada: sayfa yeniden
             # çizilince tekrar kayıt atılmasın). Kayıt hatası ekranı bozmaz.
-            st.session_state["db_status"] = save_result_to_database(st.session_state["result"])
+            st.session_state["db_status"] = save_result_to_database(st.session_state["result"], client_id)
         except Exception as error:
             st.error(f"Pipeline çalışırken beklenmeyen bir hata oluştu: {error}")
 
@@ -665,9 +740,9 @@ def main() -> None:
         st.info("Soldan bir veri kaynağı seç ve **Analizi Başlat** butonuna bas.")
         # Henüz analiz yapılmadıysa bile kayıtlı geçmiş analizler görülebilsin
         st.subheader("🗄️ Geçmiş Analizler")
-        render_saved_analyses_tab()
+        render_saved_analyses_tab(client_id)
     else:
-        render_results(result)
+        render_results(result, client_id)
 
 
 if __name__ == "__main__":
