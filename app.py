@@ -649,7 +649,7 @@ def render_saved_analyses_body(client_id: str) -> None:
         saved_name = str(selected.get("restoran_adi") or "analiz").strip().replace(" ", "_")
         st.download_button(
             label="⬇️ Bu Geçmiş Raporu İndir (.md)",
-            data=saved_report.encode("utf-8"),
+            data=str(saved_report).encode("utf-8"),
             file_name=f"{saved_name}_rapor.md",
             mime="text/markdown",
             key=f"download_saved_report_{selected['id']}",
@@ -750,9 +750,9 @@ def main() -> None:
         st.session_state["db_status"] = None
         try:
             with st.status("🚀 Ajan hattı başlatılıyor...", expanded=True) as status:
-                def handle_step(message: str) -> None:
-                    status.write(message)
-                    status.update(label=message)
+                def handle_step(step_message: str) -> None:
+                    status.write(step_message)
+                    status.update(label=step_message)
 
                 result_data = run_analysis_pipeline(
                     reviews,
