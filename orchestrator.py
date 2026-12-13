@@ -12,6 +12,7 @@ Hata yönetimi: Her ajanın hatası {"ajan", "kullanici_mesaji", "teknik_detay"}
 sözlüğüne çevrilip sonuçtaki "hatalar" listesine eklenir; arayüz bunları gösterir.
 """
 
+from collections.abc import Callable
 import time
 
 from advisor import generate_report
@@ -19,8 +20,13 @@ from analyst import run_analysis
 from critic import review_analyses
 from tools import calculate_metrics, clean_and_deduplicate, load_sample_restaurants
 
+StepCallback = Callable[[str], None] | None
+
 # Ajan çağrıları arasında beklenecek süre (dakikalık istek limitine - RPM - takılmamak için)
 PAUSE_SECONDS = 2
+
+# Adım mesajlarında gösterilecek skill adları (UI katmanından bağımsız)
+SKILL_LABELS = {"standard_report": "Standart Rapor", "crisis_report": "Kriz Raporu"}
 
 # Analiz yapılamadığında Danışman Ajan yerine kullanılacak güvenli varsayılan sonuç
 DEFAULT_ADVISOR_RESULT = {
@@ -29,6 +35,12 @@ DEFAULT_ADVISOR_RESULT = {
     "rapor": "Analiz yapılamadığı için rapor üretilemedi.",
     "hata": None,
 }
+
+
+def _notify(on_step: StepCallback, message: str) -> None:
+    """İsteğe bağlı adım takip callback'ini çağırır (arayüzden bağımsız)."""
+    if on_step is not None:
+        on_step(message)
 
 
 def wait_between_calls() -> None:
@@ -61,7 +73,11 @@ def log_round(round_no: int, total_rounds: int, critique: dict) -> dict:
     return record
 
 
-def run_review_loop(reviews: list[str], max_retries: int) -> dict:
+def run_review_loop(
+    reviews: list[str],
+    max_retries: int,
+    on_step: StepCallback = None,
+) -> dict:
     """
     Analist <-> Denetçi öz-denetim döngüsünü çalıştırır.
     En fazla (1 ilk deneme + max_retries düzeltme) tur döner.
@@ -79,6 +95,14 @@ def run_review_loop(reviews: list[str], max_retries: int) -> dict:
             wait_between_calls()
 
         # 1) Analist çalışır (ilk turdan sonra Denetçinin notlarını da alır)
+        if round_no == 1:
+            _notify(on_step, f"🔍 Tur 1: Analist Ajan {len(reviews)} yorumu sınıflandırıyor...")
+        else:
+            _notify(
+                on_step,
+                f"🔄 Tur {round_no}: Analist Ajan denetçi geri bildirimine göre düzeltiyor...",
+            )
+
         analyses, analyst_error = run_analysis(reviews, feedback=feedback)
         if analyst_error:
             errors.append(to_error_record("Analist", analyst_error))
@@ -86,6 +110,7 @@ def run_review_loop(reviews: list[str], max_retries: int) -> dict:
         # Analist boş liste döndüyse (API/JSON hatası) devam etmenin anlamı yok
         if not analyses:
             print(f"[Tur {round_no}/{total_rounds}] Analist sonuç üretemedi, döngü durduruluyor.")
+            _notify(on_step, "❌ Analist Ajanı hata verdi, süreç durduruldu.")
             return {
                 "analizler": [],
                 "denetim": critique,
@@ -96,6 +121,7 @@ def run_review_loop(reviews: list[str], max_retries: int) -> dict:
             }
 
         # 2) Denetçi çalışır (Analist çağrısından sonra kısa bekleme)
+        _notify(on_step, f"🕵️ Tur {round_no}: Denetçi Ajan analiz kalitesini kontrol ediyor...")
         wait_between_calls()
         critique = review_analyses(analyses)
         history.append(log_round(round_no, total_rounds, critique))
@@ -103,11 +129,16 @@ def run_review_loop(reviews: list[str], max_retries: int) -> dict:
         # Denetçi API hatası verdiyse kaydet ve döngüyü bitir
         if critique.get("hata"):
             errors.append(to_error_record("Denetçi", critique["hata"]))
+            _notify(on_step, "❌ Denetçi Ajanı hata verdi, denetim döngüsü durduruldu.")
             break
 
         # 3) Onaylandıysa döngü başarıyla biter
         if critique.get("onaylandi"):
+            _notify(on_step, f"✅ Tur {round_no}: Denetçi analizi onayladı.")
             break
+
+        sorun_sayisi = len(critique.get("sorunlu_yorumlar", []))
+        _notify(on_step, f"⚠️ Tur {round_no}: Denetçi {sorun_sayisi} sorun tespit etti.")
 
         # Reddedildi ama düzeltilecek yorum listesi boşsa tekrar denemek işe yaramaz
         if not critique.get("sorunlu_yorumlar"):
@@ -158,6 +189,7 @@ def run_analysis_pipeline(
     reviews: list[str],
     restaurant_name: str = "Örnek Restoran",
     max_retries: int = 2,
+    on_step: StepCallback = None,
 ) -> dict:
     """
     Yorumları temizler, Analist <-> Denetçi döngüsünü çalıştırır, metrikleri
@@ -166,26 +198,39 @@ def run_analysis_pipeline(
     # Aşama 0: Temizlik (boş ve kopya yorumları ele)
     cleaned_reviews = clean_and_deduplicate(reviews)
     print(f"Yorumlar temizlendi: {len(reviews)} -> {len(cleaned_reviews)}")
+    _notify(on_step, f"🧹 Yorumlar temizlendi ({len(reviews)} → {len(cleaned_reviews)} geçerli yorum).")
 
     # Temizlik sonrası yorum kalmadıysa API'ye hiç gitmeden güvenli sonuç döndür
     if not cleaned_reviews:
         print("Analiz edilecek geçerli yorum yok, pipeline durduruldu.")
+        _notify(on_step, "⚠️ Analiz edilecek geçerli yorum bulunamadı.")
         return build_pipeline_result(
             restaurant_name, [], {}, 0, False, [], [], dict(DEFAULT_ADVISOR_RESULT)
         )
 
     # Aşama 1: Analist <-> Denetçi öz-denetim döngüsü
-    loop_result = run_review_loop(cleaned_reviews, max_retries)
+    loop_result = run_review_loop(cleaned_reviews, max_retries, on_step=on_step)
     analyses = loop_result["analizler"]
     errors = loop_result["hatalar"]
 
     # Aşama 2: Danışman Ajan (analiz yoksa API'yi hiç çağırmadan varsayılanı kullan)
     if analyses:
+        metrics = calculate_metrics(analyses)
+        neg_percent = metrics["negatif_orani"] * 100
+        _notify(
+            on_step,
+            f"📊 Metrikler hesaplandı (Negatif oranı: %{neg_percent:.1f}). Danışman Ajan raporu yazıyor...",
+        )
         print("\nDanışman Ajan rapor hazırlıyor...")
         wait_between_calls()
         advisor_result = generate_report(analyses, restaurant_name=restaurant_name)
         if advisor_result.get("hata"):
             errors.append(to_error_record("Danışman", advisor_result["hata"]))
+            _notify(on_step, "❌ Danışman Ajanı hata verdi, rapor üretilemedi.")
+        else:
+            skill_key = advisor_result.get("secilen_skill") or ""
+            skill_label = SKILL_LABELS.get(skill_key, skill_key or "Rapor")
+            _notify(on_step, f"📝 Danışman raporu tamamlandı ({skill_label}).")
     else:
         advisor_result = dict(DEFAULT_ADVISOR_RESULT)
 

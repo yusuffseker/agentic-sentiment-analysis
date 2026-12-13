@@ -470,6 +470,15 @@ def render_report_tab(result: dict) -> None:
 
     st.markdown(advisor["rapor"])
 
+    safe_name = result["restoran"].strip().replace(" ", "_")
+    st.download_button(
+        label="⬇️ Danışman Raporunu İndir (.md)",
+        data=advisor["rapor"].encode("utf-8"),
+        file_name=f"{safe_name}_rapor.md",
+        mime="text/markdown",
+        key="download_active_report",
+    )
+
 
 def render_charts_tab(result: dict) -> None:
     """Sekme 2: Duygu dağılımı ve kategori kırılımı grafikleri."""
@@ -513,6 +522,15 @@ def render_details_tab(result: dict) -> None:
 
     st.caption(f"{len(filtered_df)} / {len(details_df)} yorum gösteriliyor")
     st.dataframe(filtered_df, hide_index=True)
+
+    safe_name = result["restoran"].strip().replace(" ", "_")
+    st.download_button(
+        label="⬇️ Yorum Tablosunu İndir (.csv)",
+        data=filtered_df.to_csv(index=False).encode("utf-8-sig"),
+        file_name=f"{safe_name}_yorumlar.csv",
+        mime="text/csv",
+        key="download_active_csv",
+    )
 
 
 def render_history_tab(result: dict) -> None:
@@ -572,6 +590,7 @@ def render_saved_analyses_tab(client_id: str) -> None:
         )
 
 
+
 def render_saved_analyses_body(client_id: str) -> None:
     """Bu tarayıcıya ait kayıtlı analizleri listeler; seçilen analizin raporunu ve yorumlarını gösterir."""
     if not safe_db_active():
@@ -624,6 +643,17 @@ def render_saved_analyses_body(client_id: str) -> None:
     )
 
     st.markdown(selected.get("rapor_metni") or "_Bu analiz için rapor metni kaydedilmemiş._")
+
+    saved_report = selected.get("rapor_metni")
+    if saved_report:
+        saved_name = str(selected.get("restoran_adi") or "analiz").strip().replace(" ", "_")
+        st.download_button(
+            label="⬇️ Bu Geçmiş Raporu İndir (.md)",
+            data=saved_report.encode("utf-8"),
+            file_name=f"{saved_name}_rapor.md",
+            mime="text/markdown",
+            key=f"download_saved_report_{selected['id']}",
+        )
 
     try:
         rows = fetch_analysis_details(selected["id"], client_id)
@@ -719,13 +749,42 @@ def main() -> None:
     if start_clicked:
         st.session_state["db_status"] = None
         try:
-            with st.spinner("Ajanlar çalışıyor (Analist ⇄ Denetçi → Danışman)..."):
-                st.session_state["result"] = run_analysis_pipeline(
-                    reviews, restaurant_name=restaurant_name, max_retries=max_retries
+            with st.status("🚀 Ajan hattı başlatılıyor...", expanded=True) as status:
+                def handle_step(message: str) -> None:
+                    status.write(message)
+                    status.update(label=message)
+
+                result_data = run_analysis_pipeline(
+                    reviews,
+                    restaurant_name=restaurant_name,
+                    max_retries=max_retries,
+                    on_step=handle_step,
                 )
-            # Analiz bitince sonucu veritabanına kaydet (sadece burada: sayfa yeniden
-            # çizilince tekrar kayıt atılmasın). Kayıt hatası ekranı bozmaz.
-            st.session_state["db_status"] = save_result_to_database(st.session_state["result"], client_id)
+                st.session_state["result"] = result_data
+
+                # Analiz bitince sonucu veritabanına kaydet (sadece burada: sayfa yeniden
+                # çizilince tekrar kayıt atılmasın). Kayıt hatası ekranı bozmaz.
+                advisor_data = result_data.get("danisman") or {}
+                if result_data.get("analizler") and advisor_data.get("rapor") and not advisor_data.get("hata"):
+                    handle_step("💾 Analiz veritabanına kaydediliyor...")
+
+                db_status_result = save_result_to_database(result_data, client_id)
+                st.session_state["db_status"] = db_status_result
+                status.write(db_status_result[1])
+
+                has_errors = bool(result_data.get("hatalar")) or not result_data.get("analizler")
+                if has_errors:
+                    status.update(
+                        label="⚠️ Analiz hata ile tamamlandı",
+                        state="error",
+                        expanded=True,
+                    )
+                else:
+                    status.update(
+                        label="✅ 3 ajanlı analiz tamamlandı!",
+                        state="complete",
+                        expanded=False,
+                    )
         except Exception as error:
             st.error(f"Pipeline çalışırken beklenmeyen bir hata oluştu: {error}")
 

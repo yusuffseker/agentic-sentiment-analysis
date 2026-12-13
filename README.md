@@ -1,183 +1,54 @@
-# Agentic Restoran Yorum Analizi
+# 🍽️ Agentic Restoran Yorum Analizi
 
-Türkçe restoran yorumlarını üç ajan, bir öz-denetim (reflection) döngüsü ve dinamik olarak seçilen rapor kılavuzları (skills) ile analiz eden, saf Python ile yazılmış bir Agentic AI uygulaması. Sistem yorumları duygu ve kategori (yemek, servis, hız, fiyat) bazında analiz eder, ironik yorumları yakalamak için sonuçları ikinci bir ajana denetletir ve restoran sahibi için Markdown formatında bir aksiyon raporu üretir.
+Google Gemini API destekli, **3 ajanlı ve öz-denetimli (self-correcting)** restoran yorum analiz ve danışmanlık uygulaması. Gerçek Google Maps yorumlarını, CSV dosyalarını veya ham metinleri analiz eder; ironi şüphesini yakalar, denetim döngüsünden geçirir, duruma göre **Standart** veya **Kriz Raporu** üretir ve sonuçları bulut veritabanında saklar.
 
-Proje bilinçli olarak LangChain, CrewAI gibi bir framework kullanmaz. Ajan mantığı, okunabilir ve öğretici olması için düz Python fonksiyonlarıyla yazılmıştır.
+🔗 **Canlı Demo:** [Streamlit Cloud Uygulaması](https://agentic-sentiment-analysis-hxdecy2znxhqnh6fbg3hhd.streamlit.app/)
 
-## Sistem Mimarisi
+## ✨ Özellikler
 
-```
-   data/sample_reviews.json      Yapıştırılan metin      CSV dosyası
-              │                          │                    │
-              └──────────────┬───────────┴────────────────────┘
-                             ▼
-                ┌─────────────────────────┐
-                │  tools.py               │  Yükleme, boş/kopya yorum temizliği
-                └────────────┬────────────┘
-                             ▼
-   ┌─────────────────────────────────────────────────────┐
-   │  orchestrator.py                                    │
-   │                                                     │
-   │   ┌──────────────┐   analizler    ┌──────────────┐  │
-   │   │  Analist     │ ─────────────► │  Denetçi     │  │
-   │   │  (analyst)   │ ◄───────────── │  (critic)    │  │
-   │   └──────────────┘  hata + düzel- └──────────────┘  │
-   │                     tme önerisi                     │
-   │        onay gelene kadar (en fazla max_retries)     │
-   └────────────────────────┬────────────────────────────┘
-                            │ doğrulanmış analizler
-                            ├──────────────► tools.calculate_metrics (kesin istatistikler)
-                            ▼
-                ┌─────────────────────────┐      ┌──────────────────────────┐
-                │  Danışman (advisor)     │ ◄─── │  skills/                 │
-                │  Markdown aksiyon raporu│      │  negatif oran < %40:     │
-                └────────────┬────────────┘      │    standard_report.md    │
-                             │                   │  negatif oran >= %40:    │
-                             │                   │    crisis_report.md      │
-                             │                   └──────────────────────────┘
-                             ▼
-                ┌─────────────────────────┐
-                │  app.py (Streamlit)     │  Özet kartları, rapor, grafikler,
-                └─────────────────────────┘  yorum tablosu, denetim geçmişi
+- **4 Veri Kaynağı:** Google Maps canlı arama & yorum çekme (SerpApi), CSV yükleme, metin yapıştırma ve hazır örnek restoran seti.
+- **3 Ajanlı Öz-Denetimli Pipeline (`Analist ⇄ Denetçi → Danışman`):** Analist yorumları duygu, kategori (`Yemek`, `Servis`, `Hız`, `Fiyat`) ve ironi bazında sınıflandırır; Denetçi tutarsızlık bulursa düzeltme turu başlatır; Danışman negatif oranına göre `Standart Rapor` veya `Kriz Raporu` kılavuzunu seçer.
+- **Canlı Adım Takibi:** Analiz sırasında hangi ajanın hangi turda çalıştığı arayüzde anlık izlenir (`on_step` callback + `st.status`).
+- **Kalıcı Veritabanı & Tarayıcı İzolasyonu:** Sonuçlar Supabase (PostgreSQL) üzerinde saklanır; üyeliksiz çerez kimliği (`client_id`) sayesinde her tarayıcı yalnızca kendi geçmişini görür ve yönetir.
+- **Dışa Aktarma:** Danışman raporları `.md`, filtrelenmiş yorum tabloları Excel uyumlu `.csv` olarak indirilebilir.
+
+## 🏗️ Akış
+
+```text
+Veri Kaynağı (Google Maps / CSV / Metin / Örnek)
+   └─▶ Analist Ajan ⇄ Denetçi Ajan (öz-denetim döngüsü)
+         └─▶ Danışman Ajan (Standart / Kriz Skill Seçimi)
+               ├─▶ Streamlit Arayüzü (Grafikler, Tablo, .md/.csv İndirme)
+               └─▶ Supabase PostgreSQL (client_id ile izole geçmiş)
 ```
 
-## Bileşenler
+## 🛠️ Teknolojiler
 
-### Ajanlar
+`Python` · `Streamlit` · `Pandas` · `Google Gemini API (google-genai)` · `Supabase (PostgreSQL)` · `SerpApi` · `streamlit-cookies-controller`
 
-| Dosya | Ajan | Görev |
-|---|---|---|
-| `analyst.py` | Analist | Yorumları tek bir API çağrısında (batch) analiz eder. Her yorum için genel duygu, dört kategoride duygu, ironi şüphesi ve kısa gerekçe içeren katı JSON üretir. Denetçiden geri bildirim gelirse analizleri bu uyarılara göre düzeltir. |
-| `critic.py` | Denetçi | Analist çıktısını denetler: ironik yorumun yanlışlıkla pozitif etiketlenmesi, kategoriler ile genel duygu arasındaki çelişki ve gerekçe uyumsuzluğu. Hata bulursa sorunlu yorumları ve düzeltme önerilerini döndürür. |
-| `advisor.py` | Danışman | Doğrulanmış analizlerden restoran sahibi için Türkçe Markdown aksiyon raporu yazar. Kullanacağı kılavuzu negatif yorum oranına göre `skills/` klasöründen seçer. |
-
-### Yardımcı modüller
-
-| Dosya | Görev |
-|---|---|
-| `orchestrator.py` | Tüm akışı yönetir: yorumları temizler, Analist ⇄ Denetçi döngüsünü çalıştırır (en fazla `max_retries` düzeltme turu), metrikleri hesaplar ve Danışmanı çağırır. Her turu `gecmis` listesinde kaydeder. |
-| `config.py` | Ortak ayarlar: aktif model adı (`GEMINI_MODEL` ortam değişkeni, yoksa `DEFAULT_MODEL`) ve API hatalarını (429, 503, geçersiz anahtar vb.) okunaklı Türkçe mesajlara çeviren `format_api_error`. |
-| `tools.py` | API çağrısı yapmayan veri araçları: metin ve CSV yükleme, boş/kopya yorum temizliği, örnek veri setini okuma ve `calculate_metrics` ile deterministik istatistikler. Sadece standart kütüphane kullanır. |
-| `app.py` | Streamlit arayüzü. Gemini API'yi doğrudan çağırmaz, yalnızca `tools.py` ve `orchestrator.py` fonksiyonlarını kullanır. Sonucu `st.session_state` içinde saklar, böylece filtre ve sekme değişimleri API'yi tekrar çağırmaz. |
-
-### Dinamik skill yapısı (`skills/`)
-
-Danışman Ajanın rapor biçimi kod içinde sabit değildir; Markdown kılavuz dosyalarından gelir. `advisor.py`, `genel_duygu` değeri `negatif` olan analizlerin oranını hesaplar ve uygun dosyayı `system_instruction` olarak modele verir:
-
-| Negatif yorum oranı | Kullanılan kılavuz |
-|---|---|
-| %40'ın altında | `skills/standard_report.md` |
-| %40 ve üzeri | `skills/crisis_report.md` |
-
-Rapor yapısını veya tonunu değiştirmek için kod yerine ilgili `.md` dosyasını düzenlemek yeterlidir.
-
-## Klasör Yapısı
-
-```
-agentic-sentiment-analysis/
-├── data/
-│   └── sample_reviews.json    # 2 restoran, 15'er örnek yorum (boş ve kopya kayıtlar dahil)
-├── skills/
-│   ├── crisis_report.md       # Negatif oran >= %40 için rapor kılavuzu
-│   └── standard_report.md     # Negatif oran < %40 için rapor kılavuzu
-├── .env.example               # Ortam değişkeni şablonu (GEMINI_API_KEY, GEMINI_MODEL)
-├── .gitignore
-├── CLAUDE.md                  # Proje bağlamı ve kodlama kuralları
-├── README.md
-├── advisor.py                 # Danışman Ajan
-├── analyst.py                 # Analist Ajan
-├── app.py                     # Streamlit arayüzü
-├── config.py                  # Model adı ve API hata mesajı yardımcıları
-├── critic.py                  # Denetçi Ajan
-├── orchestrator.py            # 3 ajanlı pipeline
-├── requirements.txt
-└── tools.py                   # Veri yükleme, temizlik ve istatistik araçları
-```
-
-`venv/` ve `.env` yerel dosyalardır, repoya eklenmez.
-
-## Kurulum ve Çalıştırma
-
-Gereksinim: Python 3.10 veya üzeri ve bir [Google Gemini API anahtarı](https://aistudio.google.com/apikey).
-
-1. Depoyu klonla ve proje klasörüne gir:
-
-   ```bash
-   git clone <repo-adresi>
-   cd agentic-sentiment-analysis
-   ```
-
-2. Sanal ortam oluştur ve etkinleştir:
-
-   ```bash
-   python -m venv venv
-
-   # Windows
-   venv\Scripts\activate
-
-   # macOS / Linux
-   source venv/bin/activate
-   ```
-
-3. Bağımlılıkları yükle:
-
-   ```bash
-   pip install -r requirements.txt
-   ```
-
-4. `.env.example` dosyasını `.env` olarak kopyala ve API anahtarını ekle:
-
-   ```bash
-   # Windows
-   copy .env.example .env
-
-   # macOS / Linux
-   cp .env.example .env
-   ```
-
-   Ardından `.env` dosyasını aç ve anahtarını yaz:
-
-   ```
-   GEMINI_API_KEY=buraya_kendi_anahtarin
-   GEMINI_MODEL=kullanmak_istedigin_model_adi
-   ```
-
-   `GEMINI_MODEL` boş bırakılırsa `config.py` içindeki `DEFAULT_MODEL` kullanılır.
-
-5. Arayüzü başlat:
-
-   ```bash
-   streamlit run app.py
-   ```
-
-   Tarayıcı otomatik açılmazsa terminalde yazan adrese (genellikle `http://localhost:8501`) git.
-
-### Arayüz kullanımı
-
-Sol menüden veri kaynağını seç: örnek restoran, yapıştırılan metin (her satıra bir yorum) veya `.csv` dosyası. Denetim tur sınırını belirle ve **Analizi Başlat**'a bas. Sonuçlar dört sekmede gösterilir: Danışman Raporu, Grafikler & Kategoriler, Yorum Detayları ve Ajan Denetim Geçmişi.
-
-### Modülleri tek tek çalıştırma
-
-Her dosyanın altında, kendi başına çalışan bir test bloğu vardır:
+## 🚀 Yerelde Kurulum
 
 ```bash
-python tools.py          # API çağrısı yapmaz: temizlik ve metrik testi
-python analyst.py        # Analist Ajanı örnek yorumlarla dener
-python critic.py         # Denetçi Ajanı sahte analizlerle dener
-python advisor.py        # İki senaryoda skill seçimini ve rapor üretimini dener
-python orchestrator.py   # Örnek veri setinden uçtan uca çalıştırır
+git clone <https://github.com/yusuffseker/agentic-sentiment-analysis>
+cd agentic-sentiment-analysis
+
+python -m venv venv
+venv\Scripts\activate      # macOS/Linux: source venv/bin/activate
+pip install -r requirements.txt
 ```
 
-## Notlar
+`.env.example` dosyasını `.env` olarak kopyalayıp anahtarlarını gir (`SUPABASE_*` ve `SERPAPI_KEY` opsiyoneldir; boşsa ilgili modüller pasif kalır):
 
-- Model adı tek bir yerden yönetilir: `GEMINI_MODEL` ortam değişkeni (`.env` veya Streamlit Secrets), yoksa `config.py` içindeki `DEFAULT_MODEL`. Aktif model arayüzde sol menünün altında görünür.
-- Tek bir analiz, `max_retries` değerine bağlı olarak en az 3, en fazla `2 × (max_retries + 1) + 1` API çağrısı yapar.
-- Dakikalık istek limitine takılmamak için ajan çağrıları arasında 2 saniye beklenir. Otomatik yeniden deneme yoktur: kota (`429`) veya yoğunluk (`503`) hatalarında ilgili ajan durur, hata ve teknik detayı arayüzde gösterilir ve analiz elle yeniden başlatılır. Ücretsiz kotayı korumak için denetim tur sınırı varsayılan olarak 1'dir.
-- `negatif_orani` değerleri kod içinde 0.0–1.0 arası ondalık sayıdır (`0.40` = %40); arayüzde yüzde olarak gösterilir.
+```env
+GEMINI_API_KEY=buraya_kendi_anahtarin
+GEMINI_MODEL=BURAYA_SECTIGIN_MODEL_ADI
+SUPABASE_URL=[https://proje-kodun.supabase.co](https://proje-kodun.supabase.co)
+SUPABASE_KEY=buraya_secret_key_gelecek
+SERPAPI_KEY=buraya_serpapi_key_gelecek
+```
 
-## Teknolojiler
+Uygulamayı başlat:
 
-- **Python**: Uygulama mantığı, framework'süz ajan akışı
-- **Google Gemini API** (`google-genai`): Analist, Denetçi ve Danışman ajanların LLM motoru
-- **Streamlit**: Web arayüzü
-- **python-dotenv**: `.env` üzerinden API anahtarı yönetimi
+```bash
+streamlit run app.py
+```
