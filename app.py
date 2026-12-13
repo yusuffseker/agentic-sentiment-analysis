@@ -5,6 +5,7 @@ Bu dosya Gemini API'yi DOĞRUDAN çağırmaz. Sadece şunları kullanır:
   - tools.py        : yorum yükleme/temizleme araçları
   - orchestrator.py : 3 ajanlı pipeline (Analist <-> Denetçi -> Danışman)
   - database.py     : Supabase'e analiz kaydı ve geçmiş analizlerin okunması
+  - fetcher.py      : SerpApi ile Google Maps restoran arama ve yorum çekme
 
 Çalıştırmak için:  streamlit run app.py
 
@@ -37,7 +38,7 @@ def bridge_secrets_to_environ() -> None:
     ajanlar anahtarı ve model adını os.environ üzerinden okuduğu için her yerde çalışır.
     Yerelde secrets.toml yoksa sessizce geçilir ve .env dosyası kullanılır.
     """
-    for key in ("GEMINI_API_KEY", "GEMINI_MODEL", "SUPABASE_URL", "SUPABASE_KEY"):
+    for key in ("GEMINI_API_KEY", "GEMINI_MODEL", "SUPABASE_URL", "SUPABASE_KEY", "SERPAPI_KEY"):
         try:
             if key in st.secrets:
                 os.environ[key] = str(st.secrets[key])
@@ -56,6 +57,12 @@ from database import (  # noqa: E402
     db_aktif_mi,
     gecmis_analizleri_getir,
 )
+from fetcher import (  # noqa: E402
+    SerpApiError,
+    fetch_google_reviews,
+    search_restaurants,
+    serpapi_aktif_mi,
+)
 
 # Sayfa ayarı
 st.set_page_config(page_title="Agentic Restoran Analizi", layout="wide")
@@ -66,13 +73,19 @@ CATEGORY_LABELS = {"yemek": "Yemek", "servis": "Servis", "hiz": "Hız", "fiyat":
 SOURCE_SAMPLE = "Örnek Restoran Seç"
 SOURCE_TEXT = "Metin Yapıştır"
 SOURCE_CSV = "CSV Yükle"
+SOURCE_MAPS = "Google Maps'ten Çek"
 
 # Restoran adı boş bırakılırsa kullanılacak varsayılan adlar (kaynağa göre)
 DEFAULT_RESTAURANT_NAMES = {
     SOURCE_SAMPLE: "Örnek Restoran",
     SOURCE_TEXT: "Adsız Restoran (Metin)",
     SOURCE_CSV: "Adsız Restoran (CSV)",
+    SOURCE_MAPS: "Google Maps Restoranı",
 }
+
+# Google Maps yorum çekme seçenekleri
+MAPS_REVIEW_COUNTS = [10, 15, 20, 30]
+MAPS_SORT_OPTIONS = {"En Yeni": "newestFirst", "En İlgili": "qualityScore"}
 
 # Veritabanındaki UTC zaman damgaları ekranda bu saat dilimine çevrilir
 DISPLAY_TIMEZONE = "Europe/Istanbul"
@@ -193,6 +206,106 @@ def build_details_dataframe(analyses: list[dict]) -> pd.DataFrame:
 
 
 # ----------------------------------------------------------------------------
+# Google Maps kaynağı
+# ----------------------------------------------------------------------------
+def format_place_label(place: dict) -> str:
+    """Mekanı 'Ad — ⭐ Puan (Yorum) | Kısa Adres' biçiminde tek satıra çevirir."""
+    rating = place.get("rating")
+    count = place.get("reviews_count")
+    rating_text = str(rating) if rating is not None else "—"
+    count_text = str(count) if count is not None else "?"
+
+    address = (place.get("address") or "").strip()
+    short_address = address if len(address) <= 40 else address[:37] + "..."
+
+    label = f"{place['title']} — ⭐ {rating_text} ({count_text})"
+    return f"{label} | {short_address}" if short_address else label
+
+
+def clear_maps_reviews() -> None:
+    """Daha önce çekilmiş Google Maps yorumlarını ve mekan adını session_state'ten siler."""
+    for key in ("maps_reviews", "maps_restaurant_name", "maps_reviews_data_id"):
+        st.session_state.pop(key, None)
+
+
+def render_maps_source() -> tuple[str, list[str]]:
+    """
+    Google Maps kaynağının sol menü arayüzünü çizer.
+    Döndürür: (restoran_adi, yorumlar). Arama sonuçları ve çekilen yorumlar
+    session_state'te durur; sayfa yeniden çizilince API tekrar çağrılmaz.
+    """
+    default_name = DEFAULT_RESTAURANT_NAMES[SOURCE_MAPS]
+
+    # SERPAPI_KEY yoksa uygulama çökmesin, sadece bilgi ver
+    if not serpapi_aktif_mi():
+        st.sidebar.warning(
+            "SERPAPI_KEY bulunamadı. Google Maps'ten yorum çekmek için `.env` dosyasına "
+            "(veya Streamlit Secrets'a) SERPAPI_KEY ekleyin."
+        )
+        return default_name, []
+
+    query = st.sidebar.text_input(
+        "Arama metni", placeholder="Örn: Kötekli burger, Sivas köfteci", key="maps_query"
+    )
+
+    # 1) Restoran ara
+    if st.sidebar.button("🔍 Restoran Ara", key="maps_search_button", disabled=not query.strip()):
+        clear_maps_reviews()                         # eski mekanın yorumları kalmasın
+        st.session_state.pop("maps_place_index", None)  # yeni listede eski seçim geçersiz
+        try:
+            with st.sidebar, st.spinner("Restoranlar aranıyor..."):
+                st.session_state["maps_places"] = search_restaurants(query)
+        except SerpApiError as error:
+            st.session_state["maps_places"] = None
+            st.sidebar.error(str(error))
+
+    places = st.session_state.get("maps_places")
+    if places is None:
+        return default_name, []                      # henüz arama yapılmadı
+    if not places:
+        st.sidebar.info("Bu aramayla eşleşen mekan bulunamadı. Farklı bir arama deneyin.")
+        return default_name, []
+
+    # 2) Mekan seç
+    selected_index = st.sidebar.selectbox(
+        "Mekan",
+        list(range(len(places))),
+        format_func=lambda i: format_place_label(places[i]),
+        key="maps_place_index",
+    )
+    place = places[selected_index]
+
+    # 3) Yorum adedi ve sıralama
+    review_count = st.sidebar.selectbox("Çekilecek yorum adedi", MAPS_REVIEW_COUNTS, index=1)
+    sort_label = st.sidebar.radio("Sıralama", list(MAPS_SORT_OPTIONS), horizontal=True)
+    st.sidebar.caption("Her çağrı SerpApi kredisi harcar (yorum çekme en fazla 4 sayfa kullanır).")
+
+    # 4) Yorumları çek
+    if st.sidebar.button("📥 Yorumları Çek", key="maps_fetch_button"):
+        clear_maps_reviews()
+        try:
+            with st.sidebar, st.spinner("Yorumlar çekiliyor..."):
+                fetched = fetch_google_reviews(
+                    place["data_id"],
+                    max_reviews=review_count,
+                    sort_by=MAPS_SORT_OPTIONS[sort_label],
+                )
+            if fetched:
+                st.session_state["maps_reviews"] = fetched
+                st.session_state["maps_restaurant_name"] = place["title"]
+                st.session_state["maps_reviews_data_id"] = place["data_id"]
+            else:
+                st.sidebar.warning("Bu mekan için metin içeren yorum bulunamadı.")
+        except SerpApiError as error:
+            st.sidebar.error(str(error))
+
+    # Çekilen yorumlar yalnızca şu an seçili mekana aitse kullanılır (yanlış ad riskine karşı)
+    if st.session_state.get("maps_reviews_data_id") == place["data_id"]:
+        return st.session_state["maps_restaurant_name"], st.session_state["maps_reviews"]
+    return place["title"], []
+
+
+# ----------------------------------------------------------------------------
 # Sol menü
 # ----------------------------------------------------------------------------
 def render_sidebar() -> tuple[list[str], str, int, bool]:
@@ -201,7 +314,7 @@ def render_sidebar() -> tuple[list[str], str, int, bool]:
     """
     st.sidebar.header("⚙️ Analiz Ayarları")
 
-    source = st.sidebar.radio("Veri kaynağı", [SOURCE_SAMPLE, SOURCE_TEXT, SOURCE_CSV])
+    source = st.sidebar.radio("Veri kaynağı", [SOURCE_SAMPLE, SOURCE_TEXT, SOURCE_CSV, SOURCE_MAPS])
 
     reviews: list[str] = []
     restaurant_name = "Örnek Restoran"
@@ -225,7 +338,7 @@ def render_sidebar() -> tuple[list[str], str, int, bool]:
         raw_text = st.sidebar.text_area("Yorumlar (her satıra bir yorum)", height=200)
         reviews = load_reviews_from_text(raw_text)
 
-    else:
+    elif source == SOURCE_CSV:
         # 3) CSV dosyası yükle
         restaurant_name = st.sidebar.text_input(
             "Restoran adı (isteğe bağlı)", placeholder="Örn: Lezzet Durağı", key="ad_csv"
@@ -236,6 +349,10 @@ def render_sidebar() -> tuple[list[str], str, int, bool]:
                 reviews = load_reviews_from_csv(uploaded_file)
             except Exception as error:
                 st.sidebar.error(f"CSV okunamadı: {error}")
+
+    else:
+        # 4) Google Maps'ten (SerpApi) restoran ara ve yorumlarını çek
+        restaurant_name, reviews = render_maps_source()
 
     # Ad boş bırakıldıysa kaynağa göre varsayılan adı kullan
     restaurant_name = restaurant_name.strip() or DEFAULT_RESTAURANT_NAMES[source]
